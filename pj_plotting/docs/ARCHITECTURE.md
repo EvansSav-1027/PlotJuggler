@@ -18,10 +18,11 @@ invariants; each header's doc-comment owns its API contract; measurements and pl
   handler that refreshes the raw curve refreshes it too, with no timer; the processor is rebuilt fresh on every
   recompute (processors are stateful) and runs over the whole input column read through the same reader as the raw
   curve.
-- **`PointSeriesXY`** pairs two columns into an XY series over a time-ordered alignment index. It caches raw
-  `TopicChunk*` in that index, so the plot drops it synchronously before an in-place dataset reload swaps chunks
-  (`datasetAboutToBeReplaced`, a `Qt::DirectConnection`: no event-loop turn may pass between the clear and the swap).
-  It ignores the display offset.
+- **`PointSeriesXY`** pairs two columns into an XY series over a time-ordered alignment index. The index holds the
+  paired values, copied under the engine lock: nothing read from a chunk outlives that lock (`TopicStorage`). The
+  plot clears it synchronously before an in-place dataset reload swaps chunks
+  (`datasetAboutToBeReplaced`, a `Qt::DirectConnection`), as it clears the other adapters' caches. It ignores the
+  display offset.
 - **`StateSeriesAdapter`** is the discrete-series counterpart feeding the State Transitions strip: a full-rebuild
   run-length reader over `rangeQuery`, correct under out-of-order chunk merges, retention eviction and dataset replaces
   because it keeps no watermark and no chunk pointer. Labels per type: `readString` copied out inside the cursor
@@ -108,7 +109,8 @@ history out of date. `onChangeCurveColor` likewise marks the trackers stale and 
 (the editor's picker) emits the undo step.
 
 - **Trackers re-sample only when `trackers_stale_` is set** (curve-list and axis changes, a visibility or colour change,
-  a layout restore), at the next replot (`beforeCanvasReplot`), not at once: a curve just added has no window yet and
+  a layout restore, an X-axis label format change: the date-time toggle can keep the tick division, so
+  `scaleDivChanged` alone misses it), at the next replot (`beforeCanvasReplot`), not at once: a curve just added has no window yet and
   sampling it would copy its whole series. A path that changes what a tracker reads (a curve's visibility or pen) must
   set the flag before it replots.
 - **XY markers ride the same pass.** An XY plot has no tracker line: each curve's dot (`CurveInfo::marker`) is placed on

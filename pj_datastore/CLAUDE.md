@@ -3,7 +3,7 @@
 The in-memory store every source writes to and every view reads from: `DataEngine` (columnar scalar time series),
 `ObjectStore` (timestamped opaque payloads), `IncrementalEngine` (derived series), the host side of the plugin data
 C ABI, and the `PJ::proc` data-processor substrate that `pj_scripting` builds filters on. Pure C++20; links
-`plotjuggler_sdk::base` plus fmt, tsl::robin_map, nanoarrow and nlohmann_json, never Qt or `pj_plugins`. Plugins reach
+`plotjuggler_sdk::base` plus fmt, tsl::robin_map, nanoarrow, nlohmann_json and zstd, never Qt or `pj_plugins`. Plugins reach
 it only through the C ABI. Timestamps are absolute int64 nanoseconds. How it works:
 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md).
 
@@ -11,9 +11,21 @@ it only through the C ABI. Timestamps are absolute int64 nanoseconds. How it wor
 
 - Every `DataEngine` access holds `lockEngine()`. `getTopicStorage()` and `typeRegistry()` do not lock: hold the lock
   while using what they return, or a worker commit races the read.
+- Nothing read from a chunk outlives the lock it was read under: a writer's commit grows a topic's last chunk in place
+  and re-encodes it when it fills, on the writer's thread. A `TopicChunk*` survives that; a value's address, a
+  `readString()` view or a column pointer does not. Copy what must last (`PointSeriesXY` copies its points).
+- A row never changes under its chunk id, and only a topic's last chunk gains rows; rows that must go between its
+  rows replace it under a new id. A consumer that remembers a chunk id also remembers how many of its rows it read
+  (`IncrementalEngine` does), or it misses the rows the chunk gains; and it knows a replacing chunk may hold rows it
+  read (`TopicChunk::replaced_id` says which), or it reads them twice.
+- A chunk has one column layout. Rows written before a column existed are in chunks that lack it, and readers (the
+  read tools' sample counts among them) take that as "not a row of this field", unlike a null: putting such rows in
+  a chunk that has the column turns them into nulls it never held.
 - Freeing or moving chunks (retention, clear, retire, detach, `flushTo()`, `replaceDatasetFrom()`, `mergeDatasets()`,
   `removeDataset()`) happens on the GUI thread after consumers drop cached `TopicChunk*`, or those pointers dangle.
 - Two engines are locked together with `lockEnginePair()`; locking one, then the other deadlocks against `flushTo()`.
+- A `LogSeriesView` (`ObjectStore::logView`) holds its topic's shared lock: never take a second view or call the store
+  while one lives, or a writer queued for the lock deadlocks the thread.
 - The engine lock and the `ObjectStore` locks never nest. Store predicates, visitors and holders of an
   `EntryTimestampsView` never call the store. Both deadlock.
 - Curves are keyed by (topic id, column index): reload and merge keep both, or saved layouts lose their curves.
@@ -35,6 +47,7 @@ it only through the C ABI. Timestamps are absolute int64 nanoseconds. How it wor
 - `reader.hpp`, `query.hpp`: `DataReader`; row cursors, series views, latest-at.
 - `chunk.hpp`, `topic_storage.hpp`, `encoding.hpp`, `column_buffer.hpp`, `buffer.hpp`, `type_registry.hpp`: storage.
 - `object_store.hpp`, `ordered_entries.hpp`, `sequential_uid.hpp`, `resident_payload_pool.hpp`: `ObjectStore`.
+- `log_entries.hpp`: `LogEntries`, the columnar zstd-compressed storage of a canonical kLog topic.
 - `incremental_engine.hpp`, `builtin_transforms.hpp`: the derived-series graph and the built-in transforms.
 - `plugin_data_host.hpp`: the C-ABI host bridges; the windowed series read and value scan the MCP tools use.
 - `arrow_import.hpp`: Arrow IPC and C streams into a `DataWriter`.
@@ -56,5 +69,6 @@ against a GUI reader); `examples/parquet_import` builds with `PJ_BUILD_PARQUET_I
 
 - [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md): data model, ingest, storage, reads, threading, pause/resume,
   reload and merge, derived series, ObjectStore, host bridges, processors, known gaps.
-- [docs/TECHNICAL_NOTES.md](./docs/TECHNICAL_NOTES.md): measurements and the alternatives tried or considered.
+- [docs/TECHNICAL_NOTES.md](./docs/TECHNICAL_NOTES.md): measurements and the alternatives tried or considered (kLog
+  compression and chunk size among them).
 - [docs/USER_GUIDE.md](./docs/USER_GUIDE.md): plugin-facing write and read patterns.

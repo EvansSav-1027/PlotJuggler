@@ -11,8 +11,10 @@
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QMenu>
+#include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QSignalBlocker>
+#include <QStringList>
 #include <QStyle>
 #include <QTextDocument>
 #include <algorithm>
@@ -30,7 +32,6 @@
 namespace PJ {
 
 using log_view::LogRow;
-using log_view::LogStore;
 using log_view::LogTableModel;
 using log_view::StoreChange;
 
@@ -105,6 +106,15 @@ LogView::LogView(QWidget* parent)
   policy->setSectionWidth(LogTableModel::kCategory, 110);
   policy->setSectionWidth(LogTableModel::kTopic, 140);
   ui_->logView->setColumnHidden(LogTableModel::kTopic, true);
+  // QTreeView fits a double-clicked divider to the rows it shows: the Time column fits the rows after the playhead too.
+  disconnect(header, &QHeaderView::sectionHandleDoubleClicked, ui_->logView, nullptr);
+  connect(header, &QHeaderView::sectionHandleDoubleClicked, this, [this](int section) {
+    if (section == LogTableModel::kTime) {
+      fitTimeColumn(/*over_user=*/true);
+    } else {
+      ui_->logView->resizeColumnToContents(section);
+    }
+  });
   refreshOptionalColumns();
   setShowFuture(LogViewState{}.show_future);
   attachPillScrollbars(this);
@@ -132,26 +142,51 @@ LogView::LogView(QWidget* parent)
   // The detail shows the current row when it is selected: follow both, since Qt moves the current row
   // before it selects it on a click, and a keyboard move can change one without the other.
   connect(ui_->logView->selectionModel(), &QItemSelectionModel::currentRowChanged, this, &LogView::updateDetail);
+  connect(ui_->logView->selectionModel(), &QItemSelectionModel::selectionChanged, this, &LogView::onSelectionChanged);
   connect(ui_->logView->selectionModel(), &QItemSelectionModel::selectionChanged, this, &LogView::updateDetail);
   connect(model_, &QAbstractItemModel::modelReset, this, &LogView::updateDetail);
+  connect(model_, &LogTableModel::filterApplied, this, &LogView::onFilterApplied);
   connect(ui_->copyButton, &QToolButton::clicked, this, [this]() {
     QGuiApplication::clipboard()->setText(ui_->detailText->toPlainText());
   });
 }
 
-LogView::~LogView() = default;
+LogView::~LogView() {
+  // The list reads store_ through the model, and store_ dies before ~QWidget closes a top-level view and lays the
+  // list out again: the list goes first.
+  delete ui_->logView;
+}
 
 void LogView::setTopicLabel(uint32_t topic, const QString& label) {
   if (topics_.contains(topic) && topics_.at(topic) == label) {
     return;
   }
-  // A topic named, or renamed, from or to a label the user hid: its rows follow the label.
-  const bool was_hidden = topics_.contains(topic) && hidden_topics_.contains(topics_.at(topic));
   topics_[topic] = label;
   refreshTopics();
-  if (was_hidden || hidden_topics_.contains(label)) {
-    applyFilters();
+  ui_->logView->viewport()->update();  // the Topic column
+}
+
+void LogView::setTopicHidden(uint32_t topic, bool hidden) {
+  if (hidden == topicHidden(topic)) {
+    return;
   }
+  if (hidden) {
+    hidden_topics_.insert(topic);
+  } else {
+    hidden_topics_.erase(topic);
+  }
+  for (QAction* action : ui_->topicsButton->menu()->actions()) {
+    if (action->data().toUInt() == topic) {
+      const QSignalBlocker blocker(action);
+      action->setChecked(!hidden);
+    }
+  }
+  updateTopicsButton();
+  applyFilters();
+}
+
+bool LogView::topicHidden(uint32_t topic) const {
+  return hidden_topics_.contains(topic);
 }
 
 std::array<QToolButton*, log_view::kToggleLevelCount> LogView::levelToggles() const {
@@ -159,84 +194,84 @@ std::array<QToolButton*, log_view::kToggleLevelCount> LogView::levelToggles() co
   return {ui_->levelDebug, ui_->levelInfo, ui_->levelWarn, ui_->levelError, ui_->levelFatal};
 }
 
-std::vector<LogRow> LogView::toRows(uint32_t topic, std::vector<LogEntry> entries) {
-  std::vector<LogRow> rows;
-  rows.reserve(entries.size());
-  uint64_t& seq = next_seq_[topic];
-  for (LogEntry& entry : entries) {
-    if (!std::isfinite(entry.time)) {
-      continue;
-    }
-    LogRow row;
-    row.time = entry.time;
-    row.stamp_ns = entry.stamp_ns;
-    row.seq = seq++;
-    row.level = entry.level;
-    row.source = store_.intern(entry.source);
-    row.category = store_.intern(entry.category);
-    row.message = std::move(entry.message);
-    log_view::stripTerminalEscapes(row.message);
-    rows.push_back(std::move(row));
-  }
-  return rows;
+void LogView::changeStore(const std::function<StoreChange()>& mutate) {
+  const std::optional<size_t> selected = selectedStoreRow();
+  followChange(mutate(), selected);
 }
 
 void LogView::appendEntries(uint32_t topic, std::vector<LogEntry> entries) {
   if (entries.empty()) {
     return;
   }
-  const std::optional<size_t> selected = selectedStoreRow();
-  const auto key = selected ? std::optional(store_.keyOf(*selected)) : std::nullopt;
-  const StoreChange change = store_.insert(topic, toRows(topic, std::move(entries)));
-  followChange(change, selected, key);
+  auto& source = entry_sources_[topic];
+  const bool fresh = !source;
+  if (fresh) {
+    source = std::make_shared<VectorLogRowSource>();
+  }
+  source->merge(std::move(entries));
+  // A new source has its own keys: what the topic showed goes.
+  changeStore([&] { return fresh ? store_.replaceWire(topic, source) : store_.update(topic, source); });
 }
 
 void LogView::replaceEntries(uint32_t topic, std::vector<LogEntry> entries) {
-  const std::optional<size_t> selected = selectedStoreRow();
-  const auto key = selected ? std::optional(store_.keyOf(*selected)) : std::nullopt;
-  next_seq_[topic] = 0;  // arrival numbers restart with a reload; RowKey re-finds the selection
-  const StoreChange change = store_.replaceWire(topic, toRows(topic, std::move(entries)));
-  followChange(change, selected, key);
+  auto source = std::make_shared<VectorLogRowSource>();
+  source->merge(std::move(entries));
+  setTopicRows(topic, source);
+  entry_sources_[topic] = std::move(source);
+}
+
+void LogView::setTopicRows(uint32_t topic, std::shared_ptr<const LogRowSource> source) {
+  entry_sources_.erase(topic);
+  // The rows under the viewport are rebuilt (a merge, a reload, a display-offset change): the scroll offset would point
+  // at other rows, so the list finds the tracker again.
+  shown_rows_ = false;
+  changeStore([&] { return store_.replaceWire(topic, std::move(source)); });
+}
+
+void LogView::updateTopicRows(uint32_t topic, std::shared_ptr<const LogRowSource> source) {
+  entry_sources_.erase(topic);
+  changeStore([&] { return store_.update(topic, std::move(source)); });
 }
 
 void LogView::removeTopic(uint32_t topic) {
-  const std::optional<size_t> selected = selectedStoreRow();
-  const auto key = selected ? std::optional(store_.keyOf(*selected)) : std::nullopt;
-  const StoreChange change = store_.removeWire(topic);
   topics_.erase(topic);
-  next_seq_.erase(topic);
+  entry_sources_.erase(topic);
   refreshTopics();
-  followChange(change, selected, key);
+  if (chosen_ && chosen_->wire == topic) {
+    chosen_.reset();  // a topic that takes the id later is not the user's choice
+  }
+  changeStore([&] { return store_.removeWire(topic); });
+  setTopicHidden(topic, false);  // the model's filter still hides the id, which a later topic may take
 }
 
-void LogView::followChange(
-    const StoreChange& change, std::optional<size_t> selected, std::optional<LogStore::RowKey> selected_key) {
+void LogView::followChange(const StoreChange& change, std::optional<size_t> selected) {
+  // Taken in the model's old rows: a list on the tracker stays on it however many rows land before it.
+  const bool on_tracker = !playing_ && trackerRowInView();
   // The detail pane's row is stale from old_tail on, and an eviction shifts every index. Checked before the model
   // follows the store: its signals may refresh the pane, in new coordinates.
   if (detail_row_ && (change.reset || change.dropped_front > 0 || *detail_row_ >= change.old_tail)) {
     detail_valid_ = false;
   }
-  model_->applyStoreChange(change);
-  refreshOptionalColumns();
-  model_->setTracker(tracker_);
-  if (selected) {
+  {
+    const QScopedValueRollback adjusting(adjusting_, true);
+    model_->applyStoreChange(change);
+    refreshOptionalColumns();
+    model_->setTracker(tracker_);
     // A row the change left in place moves by the eviction alone; its rank among equal times may not hold.
-    std::optional<size_t> now = change.kept(*selected);
-    if (!now && (change.reset || *selected >= change.old_tail)) {
-      now = store_.indexOf(*selected_key);
+    if (const std::optional<size_t> kept = selected ? change.kept(*selected) : std::nullopt) {
+      chosen_ = store_.keyOf(*kept);
     }
-    if (now && now != selectedStoreRow()) {
-      selectStoreRow(now);
-    }
+    showChosen();
   }
+  // Before the scroll: a wider column can bring the horizontal scrollbar, which takes height from the viewport.
+  autoSizeColumns();
   if (playing_) {
     scrollToTracker(true);
-  } else if (!shown_rows_ && model_->rowCount() > 0) {
+  } else if ((!shown_rows_ || on_tracker) && model_->rowCount() > 0) {
     scrollToTracker(false);
   }
   if (model_->rowCount() > 0) {
     shown_rows_ = true;
-    autoSizeColumns();
   }
   updateDetail();
 }
@@ -244,7 +279,11 @@ void LogView::followChange(
 void LogView::setTrackerTime(double time) {
   const bool moved = std::isnan(tracker_) != std::isnan(time) || (!std::isnan(time) && !sameTime(time, tracker_));
   tracker_ = time;
-  model_->setTracker(time);
+  {
+    const QScopedValueRollback adjusting(adjusting_, true);
+    model_->setTracker(time);
+    showChosen();
+  }
   if (playing_) {
     pending_seek_.reset();
     scrollToTracker(true);
@@ -271,9 +310,12 @@ void LogView::setPlaying(bool playing) {
 }
 
 void LogView::setTimeLabelFormat(TimeLabelFormat format, int decimals) {
-  model_->setTimeLabelFormat(format, decimals);
+  // The host repeats its format on every Preferences OK: only a different one fits the column again.
+  if (!model_->setTimeLabelFormat(format, decimals)) {
+    return;
+  }
   // The texts change width: fit the column again, even over a width the user set.
-  fitTimeColumn();
+  fitTimeColumn(/*over_user=*/true);
   detail_valid_ = false;
   updateDetail();
 }
@@ -284,11 +326,12 @@ void LogView::setShowFuture(bool show) {
     ui_->futureButton->setChecked(show);
   }
   ui_->futureButton->setIconPath(QString::fromLatin1(show ? kFutureShownIcon : kFutureHiddenIcon));
+  // Names what a click does, like the app's other toggles.
   ui_->futureButton->setToolTip(
-      show ? tr("Show the entries after the playhead, greyed") : tr("Hide the entries after the playhead"));
-  const std::optional<size_t> selected = selectedStoreRow();
+      show ? tr("Hide the entries after the playhead") : tr("Show the entries after the playhead, greyed"));
+  const QScopedValueRollback adjusting(adjusting_, true);
   model_->setFutureRows(show ? log_view::FutureRows::kGrey : log_view::FutureRows::kHide);
-  selectStoreRow(selected);
+  showChosen();
 }
 
 log_view::LogFilter LogView::currentFilter() const {
@@ -300,20 +343,18 @@ log_view::LogFilter LogView::currentFilter() const {
   filter.source = now.source.trimmed().toStdString();
   filter.category = now.category.trimmed().toStdString();
   filter.text = now.text.trimmed().toStdString();
-  for (const auto& [id, label] : topics_) {
-    if (hidden_topics_.contains(label)) {
-      filter.hidden_wires.push_back(id);
-    }
-  }
+  filter.hidden_wires.assign(hidden_topics_.begin(), hidden_topics_.end());
   return filter;
 }
 
 void LogView::applyFilters() {
   text_timer_.stop();
-  const std::optional<size_t> selected = selectedStoreRow();
-  const log_view::LogFilter filter = currentFilter();
-  model_->setFilter(filter);
-  selectStoreRow(selected);
+  const QScopedValueRollback adjusting(adjusting_, true);
+  model_->setFilter(currentFilter());
+}
+
+void LogView::onFilterApplied() {
+  showChosen();
   if (playing_) {
     scrollToTracker(true);
   } else if (const QModelIndex current = ui_->logView->currentIndex(); current.isValid()) {
@@ -321,30 +362,56 @@ void LogView::applyFilters() {
   } else {
     scrollToTracker(false);
   }
+  shown_rows_ = shown_rows_ || model_->rowCount() > 0;
   updateDetail();
 }
 
 std::optional<size_t> LogView::selectedStoreRow() const {
-  const QModelIndex current = ui_->logView->currentIndex();
-  if (!current.isValid() || !ui_->logView->selectionModel()->isRowSelected(current.row(), QModelIndex())) {
+  // The selection, not currentIndex(): a mouse drag selects a row before it makes it current.
+  const QModelIndexList rows = ui_->logView->selectionModel()->selectedRows();
+  if (rows.isEmpty()) {
     return std::nullopt;
   }
-  return model_->storeIndex(current.row());
+  return model_->storeIndex(rows.front().row());
 }
 
-void LogView::selectStoreRow(std::optional<size_t> store_index) {
-  if (!store_index) {
+bool LogView::trackerRowInView() const {
+  // Vertical extent only: a list scrolled sideways still shows the row.
+  const QRect rect = ui_->logView->visualRect(model_->index(model_->revealedRows() - 1, 0));
+  return rect.isValid() && rect.bottom() >= 0 && rect.top() < ui_->logView->viewport()->height();
+}
+
+void LogView::onSelectionChanged() {
+  if (adjusting_) {
     return;
   }
-  const int row = model_->rowOf(*store_index);
-  if (row < 0) {
-    return;
+  const std::optional<size_t> selected = selectedStoreRow();
+  chosen_ = selected ? std::optional(store_.keyOf(*selected)) : std::nullopt;
+}
+
+void LogView::showChosen() {
+  const QScopedValueRollback adjusting(adjusting_, true);
+  const std::optional<size_t> index = chosen_ ? store_.indexOf(*chosen_) : std::nullopt;
+  if (const int row = index ? model_->rowOf(*index) : -1; row >= 0) {
+    if (selectedStoreRow() != index) {
+      selectRow(row);
+    }
+  } else if (chosen_ || ui_->logView->selectionModel()->hasSelection()) {
+    ui_->logView->selectionModel()->clear();  // no neighbour in its place
   }
+}
+
+void LogView::selectRow(int row) {
   const bool auto_scroll = ui_->logView->hasAutoScroll();
   ui_->logView->setAutoScroll(false);  // re-selecting must not move the view by itself
   ui_->logView->selectionModel()->setCurrentIndex(
       model_->index(row, 0), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
   ui_->logView->setAutoScroll(auto_scroll);
+}
+
+void LogView::updateTopicsButton() {
+  // A hidden topic keeps the menu that unhides it, the only one left too.
+  ui_->topicsButton->setVisible(topics_.size() > 1 || !hidden_topics_.empty());
 }
 
 void LogView::refreshTopics() {
@@ -353,19 +420,13 @@ void LogView::refreshTopics() {
   for (const auto& [id, label] : topics_) {
     QAction* action = menu->addAction(label);
     action->setCheckable(true);
-    action->setChecked(!hidden_topics_.contains(label));
-    connect(action, &QAction::toggled, this, [this, label](bool shown) {
-      if (shown) {
-        hidden_topics_.removeAll(label);
-      } else if (!hidden_topics_.contains(label)) {
-        hidden_topics_.append(label);
-      }
-      applyFilters();
-    });
+    action->setChecked(!topicHidden(id));
+    action->setData(id);
+    connect(action, &QAction::toggled, this, [this, id](bool shown) { setTopicHidden(id, !shown); });
     connect(action, &QAction::triggered, this, &LogView::stateEdited);
   }
   const bool several = topics_.size() > 1;
-  ui_->topicsButton->setVisible(several);
+  updateTopicsButton();
   ui_->logView->setColumnHidden(LogTableModel::kTopic, !several);
   ui_->pages->setCurrentWidget(topics_.empty() ? ui_->emptyPage : ui_->contentPage);
 }
@@ -393,9 +454,9 @@ void LogView::updateDetail() {
   ui_->copyButton->setEnabled(selected.has_value());
   QString text;
   if (selected && *selected < store_.size()) {
-    const LogRow& row = store_.row(*selected);
+    const LogRow row = store_.row(*selected);
     QStringList lines;
-    lines << tr("Time: %1").arg(model_->timeText(row));
+    lines << tr("Time: %1").arg(model_->timeText(row.time));
     lines << tr("Stamp: %1").arg(formatStamp(row.stamp_ns));
     lines << tr("Level: %1").arg(LogTableModel::levelName(row.level));
     lines << tr("Source: %1").arg(QString::fromStdString(store_.text(row.source)));
@@ -458,22 +519,30 @@ int LogView::fitWidth(const QString& text, int column) const {
       header->fontMetrics().horizontalAdvance(title) + head_pad);
 }
 
-bool LogView::fitTimeColumn() {
-  if (model_->rowCount() == 0) {
-    return false;
+void LogView::fitTimeColumn(bool over_user) {
+  if (store_.size() == 0) {
+    if (over_user) {
+      time_width_ = 0;  // the next rows fit it
+    }
+    return;
   }
-  const std::optional<size_t> last = model_->storeIndex(model_->rowCount() - 1);
-  if (!last || *last >= store_.size()) {
-    return false;
+  // The store is in time order: its first and last rows bound every time text, the rows not shown yet included.
+  const int needed = std::max(
+      fitWidth(model_->timeText(store_.ref(0).time), LogTableModel::kTime),
+      fitWidth(model_->timeText(store_.ref(store_.size() - 1).time), LogTableModel::kTime));
+  QHeaderView* header = ui_->logView->header();
+  const int width = header->sectionSize(LogTableModel::kTime);
+  // Never over a width the user dragged: columns do not move under the user.
+  if (time_width_ != 0 && !over_user && (width != time_width_ || needed == width)) {
+    return;
   }
-  HeaderResizePolicy::install(ui_->logView->header())
-      ->setSectionWidth(LogTableModel::kTime, fitWidth(model_->timeText(store_.row(*last)), LogTableModel::kTime));
-  return true;
+  HeaderResizePolicy::install(header)->setSectionWidth(LogTableModel::kTime, needed);
+  time_width_ = header->sectionSize(LogTableModel::kTime);
 }
 
 void LogView::autoSizeColumns() {
-  // Once: later growth of the times does not move the columns under the user.
-  if (columns_fitted_ || !fitTimeColumn()) {
+  fitTimeColumn(/*over_user=*/false);
+  if (level_fitted_ || store_.size() == 0) {
     return;
   }
   QString widest_level;
@@ -486,7 +555,7 @@ void LogView::autoSizeColumns() {
   }
   HeaderResizePolicy::install(ui_->logView->header())
       ->setSectionWidth(LogTableModel::kLevel, fitWidth(widest_level, LogTableModel::kLevel));
-  columns_fitted_ = true;
+  level_fitted_ = true;
 }
 
 void LogView::onRowDoubleClicked(const QModelIndex& index) {
@@ -497,7 +566,7 @@ void LogView::onRowDoubleClicked(const QModelIndex& index) {
   if (!store_index || *store_index >= store_.size()) {
     return;
   }
-  const double time = store_.row(*store_index).time;
+  const double time = store_.ref(*store_index).time;
   pending_seek_ = time;
   emit seekRequested(time);
 }
@@ -511,7 +580,6 @@ LogViewState LogView::state() const {
   state.source = ui_->sourceEdit->text();
   state.category = ui_->categoryEdit->text();
   state.text = ui_->filterEdit->text();
-  state.hidden_topics = hidden_topics_;
   state.show_future = ui_->futureButton->isChecked();
   return state;
 }
@@ -529,8 +597,6 @@ void LogView::applyState(const LogViewState& state) {
     edit->setText(*text);
   }
   refreshOptionalColumns();  // a restored filter keeps its field visible
-  hidden_topics_ = state.hidden_topics;
-  refreshTopics();
   setShowFuture(state.show_future);
   applyFilters();
 }

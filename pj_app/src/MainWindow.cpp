@@ -533,6 +533,13 @@ std::array<PanelToggle, 3> panelToggles(Ui::MainWindow* ui) {
   }};
 }
 
+void setPanelShown(const PanelToggle& toggle, bool visible, const QString& theme) {
+  toggle.target->setVisible(visible);
+  const QString icon = QString::fromLatin1(visible ? toggle.icon_path_on : toggle.icon_path_off);
+  toggle.button->setProperty("iconPath", icon);
+  toggle.button->setIcon(loadSvg(icon, theme));
+}
+
 // MEMFS in the browser; a temporary directory on the desktop, reached only by tests (presets are browser-only),
 // where a crashed process's leased files can linger.
 QString presetStagingRoot() {
@@ -1253,26 +1260,17 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
   forEachPlot([this](PlotWidget* plot) { applyGlobalToggles(plot); });
   applyShowPointsTo2DWidgets();
 
-  // Not checkable: the glyph shows the state, through the "iconPath" property applyIcons() tints. Not persisted:
-  // every launch opens with only the left panel.
+  // Not checkable: the glyph shows the state, through the "iconPath" property applyIcons() tints. Every launch opens
+  // with only the left panel; a layout's <chrome_state left_panel_visible> then sets that one.
   for (const PanelToggle& toggle : panelToggles(ui_)) {
-    const bool visible = (toggle.target == ui_->leftColumn);
-    toggle.target->setVisible(visible);
     toggle.button->setCheckable(false);
-    toggle.button->setProperty("iconPath", QString::fromLatin1(visible ? toggle.icon_path_on : toggle.icon_path_off));
-    QPushButton* button = toggle.button;
-    QWidget* target = toggle.target;
-    const QString icon_on = QString::fromLatin1(toggle.icon_path_on);
-    const QString icon_off = QString::fromLatin1(toggle.icon_path_off);
-    connect(button, &QPushButton::clicked, this, [this, button, target, icon_on, icon_off]() {
-      const bool now_visible = !target->isVisible();
-      target->setVisible(now_visible);
-      const QString icon = now_visible ? icon_on : icon_off;
-      button->setProperty("iconPath", icon);
-      button->setIcon(loadSvg(icon, theme_->currentTheme()));
+    setPanelShown(toggle, toggle.target == ui_->leftColumn, theme_->currentTheme());
+    connect(toggle.button, &QPushButton::clicked, this, [this, toggle]() {
+      const bool now_visible = !toggle.target->isVisible();
+      setPanelShown(toggle, now_visible, theme_->currentTheme());
       // The strip's expanded height survives fold cycles; applyBottomPanelConstraints owns the open floor and the
       // closed lock.
-      if (target == ui_->timelineStrip) {
+      if (toggle.target == ui_->timelineStrip) {
         const QList<int> sizes = ui_->timelineSplitter->sizes();
         const int total = sizes[0] + sizes[1];
         if (now_visible) {
@@ -1578,6 +1576,12 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
         // new file's start in a multi-file load. The cursor is set on completion by seedPlaybackFromSession.
         session_->recomputeRange();
       });
+  // The range covers only listed items, and during a load the catalog may list a commit's topics later, from a timer.
+  connect(&session_->catalogModel(), &CatalogModel::itemsAdded, this, [this](const std::vector<CatalogItem>&) {
+    if (active_streaming_dataset_id_ == 0) {
+      session_->recomputeRange();
+    }
+  });
 
   refreshStreamingCombo();
   connect(
@@ -2015,6 +2019,9 @@ IDataWidget* MainWindow::makeSceneDock(const QString& kind, QWidget* parent) {
     auto* widget = new Scene3DDockWidget(parent);
     connect(widget, &SceneDockWidget::pendingRestoresChanged, this, &MainWindow::schedulePendingDisplayBindingRebuild);
     connect(widget, &SceneDockWidget::topicRefused, this, [this](const QString& reason) { showToast(reason); });
+    connect(widget, &SceneDockWidget::restoreElementSkipped, this, [this, widget](const QString& line) {
+      reportSkippedSceneElement(widget, line);
+    });
     connect(widget, &SceneDockWidget::workspaceChanged, &scene_undo_debounce_, qOverload<>(&QTimer::start));
     widget->setSessionManager(&session_->sessionManager());
     widget->setTransformService(transform_service_.get());
@@ -2046,6 +2053,9 @@ IDataWidget* MainWindow::makeSceneDock(const QString& kind, QWidget* parent) {
     auto* widget = new Scene2DDockWidget(parent);
     connect(widget, &SceneDockWidget::pendingRestoresChanged, this, &MainWindow::schedulePendingDisplayBindingRebuild);
     connect(widget, &SceneDockWidget::topicRefused, this, [this](const QString& reason) { showToast(reason); });
+    connect(widget, &SceneDockWidget::restoreElementSkipped, this, [this, widget](const QString& line) {
+      reportSkippedSceneElement(widget, line);
+    });
     connect(widget, &SceneDockWidget::workspaceChanged, &scene_undo_debounce_, qOverload<>(&QTimer::start));
     widget->setSessionManager(&session_->sessionManager());
     topic_demand_controller_->registerSceneDock(widget);
@@ -2104,6 +2114,7 @@ EmbeddedViewHost MainWindow::makeEmbeddedViewHost() {
     // reaches the plugin as scene_view_error instead of a toast.
     disconnect(view, &SceneDockWidget::workspaceChanged, &scene_undo_debounce_, nullptr);
     disconnect(view, &SceneDockWidget::topicRefused, this, nullptr);
+    disconnect(view, &SceneDockWidget::restoreElementSkipped, this, nullptr);
     embedded_scene_views_.append(view);
     frameDroppedScene3dContent(widget);
     return view;
@@ -6899,18 +6910,27 @@ void MainWindow::loadAtStartup(const QStringList& data_files, const QString& lay
   // The file list only for a layout naming at most one dataset: one naming several keeps its own bindings, mapped to
   // the files ("Command-line startup"), and never asks which datasets to show.
   bool list_files = false;
+  QHash<QString, layout_xml::DataSourceRef> layout_sources;
   if (!layout_path.isEmpty()) {
-    QFile file(layout_path);
-    QDomDocument doc;
-    list_files =
-        file.open(QIODevice::ReadOnly) && doc.setContent(&file) && layout_xml::datasetIdentities(doc).size() <= 1;
+    QString error;
+    if (std::optional<QDomDocument> doc = readLayoutFile(layout_path, error, nullptr)) {  // the layout load reports it
+      list_files = layout_xml::datasetIdentities(*doc).size() <= 1;
+      layout_sources = layoutSourcesOfFiles(*doc, QFileInfo(layout_path).absoluteDir(), absolute_files);
+    }
   }
-  const bool ask_mode = file_loader_->batchRepeatsADialog(absolute_files);
+  // A file the layout configures opens no dialog, so it has nothing to ask about.
+  QStringList dialog_files;
+  for (const QString& path : absolute_files) {
+    if (!layout_sources.contains(path)) {
+      dialog_files.push_back(path);
+    }
+  }
+  const bool ask_mode = file_loader_->batchRepeatsADialog(dialog_files);
   if (interactive && absolute_files.size() >= 2 && (ask_mode || list_files)) {
     QPointer<MainWindow> self(this);
     BatchLoadDialog::ask(
         this, absolute_files, ask_mode, list_files,
-        [self, absolute_files, layout_path](std::optional<BatchLoadDialog::Answer> answer) {
+        [self, absolute_files, layout_path, layout_sources](std::optional<BatchLoadDialog::Answer> answer) {
           if (self.isNull()) {
             return;
           }
@@ -6920,15 +6940,60 @@ void MainWindow::loadAtStartup(const QStringList& data_files, const QString& lay
             }
             return;
           }
-          self->loadStartupFiles(absolute_files, layout_path, /*interactive=*/true, answer->batch, answer->compared);
+          self->loadStartupFiles(
+              absolute_files, layout_path, layout_sources, /*interactive=*/true, answer->batch, answer->compared);
         });
     return;
   }
-  loadStartupFiles(absolute_files, layout_path, interactive, nullptr, {});
+  loadStartupFiles(absolute_files, layout_path, layout_sources, interactive, nullptr, {});
+}
+
+QHash<QString, layout_xml::DataSourceRef> MainWindow::layoutSourcesOfFiles(
+    QDomDocument doc, const QDir& layout_dir, const QStringList& files) {
+  QHash<QString, layout_xml::DataSourceRef> by_file;
+  static_cast<void>(layout_xml::resolveDatasetSourcePaths(doc, layout_dir));
+  const QList<layout_xml::DataSourceRef> sources = layout_xml::extractDataSource(doc, layout_dir);
+  QStringList source_order;
+  for (const layout_xml::DataSourceRef& source : sources) {
+    source_order.push_back(source.resolved_path);
+  }
+  // A source that names its loader, even with an empty configuration: a plugin with no settings saves one.
+  const auto names_loader = [](const layout_xml::DataSourceRef& source) {
+    return !source.resolved_path.isEmpty() && (!source.plugin_id.isEmpty() || !source.plugin_manifest_id.isEmpty());
+  };
+  // By the path string first: isSamePath needs both files on disk, and the saved one may be gone.
+  const auto same_file = [](const QString& a, const QString& b) {
+    return QDir::cleanPath(a) == QDir::cleanPath(b) || layout_xml::isSamePath(a, b);
+  };
+  // A file that is itself a source of the layout takes its own configuration, whichever dataset it stands for.
+  for (const QString& file : files) {
+    for (const layout_xml::DataSourceRef& source : sources) {
+      if (names_loader(source) && same_file(source.resolved_path, file)) {
+        by_file.insert(file, source);
+        break;
+      }
+    }
+  }
+  for (const layout_xml::DatasetFileMatch& match : layout_xml::matchDatasetsToFiles(doc, files, source_order)) {
+    if (match.rule == layout_xml::DatasetFileMatch::Rule::kAlias || by_file.contains(match.file)) {
+      continue;
+    }
+    // A label-only identity (an element naming the dataset by its file name alone) is the source of that name.
+    const bool by_label = !QFileInfo(match.identity).isAbsolute();
+    for (const layout_xml::DataSourceRef& source : sources) {
+      if (names_loader(source) && (by_label ? QFileInfo(source.resolved_path).fileName() == match.identity
+                                            : same_file(source.resolved_path, match.identity))) {
+        by_file.insert(match.file, source);
+        break;
+      }
+    }
+  }
+  return by_file;
 }
 
 void MainWindow::loadStartupFiles(
-    const QStringList& absolute_files, const QString& layout_path, bool interactive,
+    const QStringList& absolute_files, const QString& layout_path,
+    const QHash<QString, layout_xml::DataSourceRef>& layout_sources, bool interactive,
     const std::shared_ptr<LoadBatch>& load_batch, const QStringList& compared) {
   const LayoutLoadInteractivity layout_interactivity =
       interactive ? LayoutLoadInteractivity::kStartupAttended : LayoutLoadInteractivity::kAutomated;
@@ -6969,6 +7034,23 @@ void MainWindow::loadStartupFiles(
   for (const QString& path : absolute_files) {
     LoadHints hints;
     hints.dialog_policy = interactive ? DialogPolicy::kInteractive : DialogPolicy::kNever;
+    // The layout's saved loader configuration answers the dialog, pointed at this file as a replay points it at a
+    // moved one (the saved path is recorded, so the loader finds the files saved beside it). One that is not a JSON
+    // object cannot be pointed anywhere: the file then loads as a plain -d file.
+    const auto source = layout_sources.constFind(path);
+    if (auto pointed = source != layout_sources.cend()
+                           ? detail::rewriteReplayFilepaths(
+                                 source->plugin_config_json.toStdString(), path, detail::SavedFilepath::kRecord)
+                           : std::nullopt) {
+      hints = layoutReplayHints(*source, /*prefer_reuse=*/false);
+      hints.require_expected_plugin = false;
+      if (interactive) {
+        // kPreferPreset replays a preset byte-exact, so it is pointed here; a configuration the plugin refuses
+        // still opens the dialog. kNever points the saved one itself.
+        hints.preset_config_json = QString::fromStdString(*pointed);
+        hints.dialog_policy = DialogPolicy::kPreferPreset;
+      }
+    }
     hints.batch = load_batch;
     const auto ticket =
         file_loader_->loadFileTicketed(LoadInput::fromNativePath(path), interactive ? this : nullptr, hints);
@@ -7352,11 +7434,27 @@ MainWindow::SceneRestoreVerdict MainWindow::settleSceneRestores() {
   // folded here because a dock cannot see its siblings.
   forEachSceneDock([](SceneDockWidget* scene_dock) { scene_dock->finishRestore(); });
   SceneRestoreVerdict verdict;
-  forEachSceneDock([&verdict](SceneDockWidget* scene_dock) {
-    verdict.failed = verdict.failed || scene_dock->workspaceRestoreFailed();
-  });
+  verdict.skipped = scene_restore_skips_ > 0;
   verdict.blocking_topics = unresolvedPendingSceneRestores();
   return verdict;
+}
+
+void MainWindow::reportSkippedSceneElement(const QWidget* scene_dock, const QString& line) {
+  ++scene_restore_skips_;
+  // The hosting dock's name is what the user sees (a layout restores it before the dock's content); the scene's own
+  // title is an automatic one.
+  QString title;
+  for (const QWidget* w = scene_dock; w != nullptr && title.isEmpty(); w = w->parentWidget()) {
+    if (const auto* dock = qobject_cast<const DockWidget*>(w); dock != nullptr && dock->name() != "..."_L1) {
+      title = dock->name();
+    }
+  }
+  if (title.isEmpty()) {
+    title = scene_dock->windowTitle();
+  }
+  emitDiagnostic(
+      DiagnosticLevel::kWarning, "Layout", "layout-scene-element-skipped",
+      tr("%1: %2").arg(title.isEmpty() ? tr("A 2D/3D view") : title, line));
 }
 
 int MainWindow::retryPendingSceneRestores(const std::vector<CatalogItem>& items) {
@@ -7489,17 +7587,8 @@ void MainWindow::onProgressiveLayoutDrained() {
     return;
   }
 
-  // A rejected element fails the transaction, not merely warns: otherwise the partial scene becomes the baseline.
-  if (settleSceneRestores().failed) {
-    const bool rolled_back = abortProgressiveRestore();
-    reportLayoutRestoreIssue(
-        policy, "scene-restore-failed",
-        rolled_back ? tr("A saved scene element was invalid; the previous workspace was restored.")
-                    : tr("A saved scene element was invalid, and the previous workspace could not be fully restored "
-                         "against the reloaded data. The partial layout was kept as the new undo baseline."));
-    emit layoutRestoreSettled(false, progressive_load_);
-    return;
-  }
+  // A skipped scene element is already reported; a layout load keeps the rest.
+  static_cast<void>(settleSceneRestores());
 
   if (pending_binder_ != nullptr) {
     static_cast<void>(pending_binder_->flush({}));
@@ -8693,7 +8782,9 @@ MainWindow::RestoreResult MainWindow::applyWorkspace(
         tr("%n layout curve(s) could not be bound: %1", nullptr, static_cast<int>(shown.size()))
             .arg(shown.join(u", "_s)));
   }
-  // kSilentDrop leaves unresolved curves for xmlLoadState to discard.
+  // kSilentDrop leaves unresolved curves for xmlLoadState to discard. The skips counted are this restore's: a
+  // processor restored above can resolve a pending element of a dock this load is about to replace.
+  scene_restore_skips_ = 0;
   if (!xmlLoadState(doc, intent)) {
     return RestoreResult::kFailed;
   }
@@ -8705,14 +8796,16 @@ MainWindow::RestoreResult MainWindow::applyWorkspace(
     return RestoreResult::kFailed;
   }
   rebuildPendingDisplayBindings(doc);
-  // No drain follows a blocking load or a history replay: a rejected scene element, or an unresolved blocking one
-  // in an exact snapshot, fails the transaction rather than committing a partial scene.
+  // No drain follows a blocking load or a history replay: an unresolved blocking scene element in an exact restore,
+  // or a skipped one in a history replay, fails the transaction rather than committing a partial scene. A layout
+  // (the browser applies one exactly) keeps its other elements: the skipped ones are already reported.
   const SceneRestoreVerdict scenes = settleSceneRestores();
-  if (scenes.failed || (policy == MissingCurvePolicy::kExact && !scenes.blocking_topics.isEmpty())) {
+  const bool exact = policy == MissingCurvePolicy::kExact;
+  if (exact && (!scenes.blocking_topics.isEmpty() || (scenes.skipped && intent == RestoreIntent::kHistory))) {
     emitDiagnostic(
         DiagnosticLevel::kWarning, "Layout", "layout-scene-failed",
-        scenes.failed ? tr("A 2D/3D scene could not restore its layers (the element is named in the log).")
-                      : tr("Scene layers have no matching data: %1").arg(scenes.blocking_topics.join(u", "_s)));
+        scenes.skipped ? tr("A 2D/3D scene could not restore its layers (the element is named in the log).")
+                       : tr("Scene layers have no matching data: %1").arg(scenes.blocking_topics.join(u", "_s)));
     return RestoreResult::kFailed;
   }
   if (policy == MissingCurvePolicy::kPrompt && !scenes.blocking_topics.isEmpty()) {
@@ -9126,8 +9219,6 @@ void MainWindow::restoreSourceTimelineViewState(const QDomElement& element) {
 QDomElement MainWindow::saveRightPanelState(QDomDocument& doc) const {
   QDomElement element = doc.createElement(u"right_panel_state"_s);
 
-  // The panel's open/closed state is a QSettings preference, not document state.
-
   // The value, not the button index, which depends on declaration order.
   if (width_button_group_ != nullptr) {
     const int id = width_button_group_->checkedId();
@@ -9274,7 +9365,8 @@ void MainWindow::restoreRightPanelState(const QDomElement& element) {
 QDomElement MainWindow::saveChromeState(QDomDocument& doc) const {
   QDomElement element = doc.createElement(u"chrome_state"_s);
 
-  // Only the main splitter: panel visibility and the timeline-strip height are launch state.
+  // The main splitter and the left panel's visibility; the other panels and the timeline-strip height are launch
+  // state.
   const auto join_sizes = [](QSplitter* splitter) {
     QStringList parts;
     const QList<int> sizes = splitter->sizes();
@@ -9285,9 +9377,12 @@ QDomElement MainWindow::saveChromeState(QDomDocument& doc) const {
     return parts.join(QLatin1Char(','));
   };
 
-  if (ui_->mainSplitter != nullptr) {
+  // A hidden panel's size is 0, which a restore would turn into the panel's minimum width.
+  if (ui_->mainSplitter != nullptr && !ui_->leftColumn->isHidden()) {
     element.setAttribute(u"main_splitter_sizes"_s, join_sizes(ui_->mainSplitter));
   }
+  // isHidden, not isVisible: a layout saved before the first show still records the panel as open.
+  element.setAttribute(u"left_panel_visible"_s, ui_->leftColumn->isHidden() ? u"false"_s : u"true"_s);
 
   return element;
 }
@@ -9321,6 +9416,14 @@ void MainWindow::restoreChromeState(const QDomElement& element) {
 
   if (element.hasAttribute(u"main_splitter_sizes"_s)) {
     apply_splitter(ui_->mainSplitter, element.attribute(u"main_splitter_sizes"_s));
+  }
+  // Absent in older layouts: the panel stays as the user has it.
+  if (element.hasAttribute(u"left_panel_visible"_s)) {
+    for (const PanelToggle& toggle : panelToggles(ui_)) {
+      if (toggle.target == ui_->leftColumn) {
+        setPanelShown(toggle, element.attribute(u"left_panel_visible"_s) != "false"_L1, theme_->currentTheme());
+      }
+    }
   }
 }
 

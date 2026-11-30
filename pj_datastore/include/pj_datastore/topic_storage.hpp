@@ -6,6 +6,7 @@
 #include <deque>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -51,8 +52,9 @@ struct TopicMetadata {
 class DataEngine;
 
 /// One topic's committed chunks, in commit order. Out-of-order ingest makes chunk time ranges overlap, so readers
-/// merge across chunks. Also holds the inline column layout of schema-less topics and the array-expansion counts.
-/// Guarded by the engine lock.
+/// merge across chunks. Only the last chunk changes, in place (appendRows), so nothing read from a chunk outlives the
+/// engine lock it was read under. Also holds the inline column layout of schema-less topics and the array-expansion
+/// counts. Guarded by the engine lock.
 class TopicStorage {
  public:
   TopicStorage(TopicId topic_id, TopicDescriptor descriptor);
@@ -60,6 +62,18 @@ class TopicStorage {
   /// Never rejects a chunk, overlapping ones included: rejecting would drop late data. Gives the chunk a fresh id when
   /// its id is not above this topic's newest, so ids ascend in commit order.
   [[nodiscard]] PJ::Status appendSealedChunk(TopicChunk chunk);
+
+  /// Commits a writer's rows without sealing them into a chunk of their own: they extend the topic's last chunk while
+  /// it has room and their column layout (TopicChunkBuilder::hasLayoutOf), and start a new chunk otherwise. Rows older
+  /// than the last chunk's newest are merged into it in timestamp order, which gives it a new id. A chunk is
+  /// re-encoded once, when it reaches the topic's max_chunk_rows, so a topic's chunks are cut by its rows and its
+  /// layout, not by how often its writer commits. `batch` is left for clearRows(): its rows are sorted and may have
+  /// been moved out.
+  void appendRows(TopicChunkBuilder& batch);
+
+  /// Re-encodes the last chunk if appendRows() left it in growable form: call when a source ends, so a chunk that will
+  /// not fill does not stay stored raw.
+  void compactLastChunk();
 
   /// Drops the chunks that end before `t_keep_min` and raises the retention floor to it (rows of a chunk straddling
   /// the floor stay in memory but are hidden).
@@ -81,6 +95,8 @@ class TopicStorage {
     uint32_t truncated_sample_count = 0;
     std::unordered_map<std::string, uint32_t> array_expansion_counts;
     std::unordered_set<FieldId> retired_columns;
+    std::unordered_map<FieldId, std::string> field_metadata;
+    std::string topic_metadata;
   };
 
   /// Takes the chunks and metadata out, leaving the storage as clearChunks() would, so restoreChunks() can undo a
@@ -98,6 +114,8 @@ class TopicStorage {
   /// The layout of a schema-less topic, stored at writer registration so the incremental engine and new writers
   /// resolve it before any chunk is committed.
   void setColumnDescriptors(std::vector<ColumnDescriptor> descs) noexcept;
+  /// Appends one column without copying the layout, which is quadratic for a topic that grows column by column.
+  void addColumnDescriptor(ColumnDescriptor desc);
 
   [[nodiscard]] const std::vector<ColumnDescriptor>& columnDescriptors() const noexcept;
 
@@ -106,6 +124,22 @@ class TopicStorage {
   /// address columns by them), so listings skip it through isColumnRetired(). A chunk holding a value of a retired
   /// column un-retires it.
   void retireValuelessColumns();
+
+  /// Plugin-supplied JSON metadata of a column, kept as sent (validation is the caller's); empty text clears it.
+  /// Kept apart from ColumnDescriptor and untouched by clearChunks(): it describes the column, not its rows.
+  void setFieldMetadata(FieldId field_id, std::string metadata_json);
+
+  /// Empty when the column has none; valid until the next setFieldMetadata().
+  [[nodiscard]] std::string_view fieldMetadata(FieldId field_id) const noexcept;
+
+  /// Plugin-supplied JSON metadata of the topic itself, kept as sent (validation is the caller's); empty text clears
+  /// it. Untouched by clearChunks(): it describes the topic, not its rows.
+  void setTopicMetadata(std::string metadata_json);
+
+  /// Empty when the topic has none; valid until the next setTopicMetadata().
+  [[nodiscard]] std::string_view topicMetadata() const noexcept {
+    return topic_metadata_;
+  }
 
   [[nodiscard]] bool isColumnRetired(FieldId field_id) const noexcept {
     return retired_columns_.count(field_id) != 0;
@@ -187,6 +221,19 @@ class TopicStorage {
   void ensureWholeNumberAggregate() const;
   // direction: +1 adds the chunk's float columns, -1 removes them.
   void foldWholeNumbers(const TopicChunk& chunk, int direction) const;
+  // `evidence` is a WholeEvidence (topic_storage.cpp) of one chunk about `field_id`.
+  void foldWholeEvidence(FieldId field_id, uint8_t evidence, int direction) const;
+  // Runs `change` on `chunk`, already stored, and moves the whole-number aggregate by what it changed.
+  // Moves the cached chunk aggregate by `stats` against what the chunk held before (0, 0 for a new one).
+  void foldChunkAggregate(const ChunkStats& stats, uint32_t rows_before, uint64_t bytes_before);
+  template <typename Change>
+  void changeStoredChunk(TopicChunk& chunk, Change&& change);
+  // Grows `chunk`, the last one, by `count` rows of `batch` and keeps the cached aggregates in step.
+  void extendLastChunk(TopicChunk& chunk, const TopicChunkBuilder& batch, std::size_t first, std::size_t count);
+  // compact() on the last chunk, keeping the byte-size aggregate in step.
+  void compactChunk(TopicChunk& chunk);
+  // Replaces `chunk`, the last one, by itself merged with `batch`'s rows in timestamp order, under a new id.
+  void mergeIntoLastChunk(TopicChunk& chunk, const TopicChunkBuilder& batch);
   void unretireColumnsWithValues(const TopicChunk& chunk);
 
   TopicId topic_id_;
@@ -215,8 +262,15 @@ class TopicStorage {
   uint64_t series_generation_ = 0;
   Timestamp retention_floor_ = kNoRetentionFloor;
   ChunkId evicted_through_chunk_id_ = 0;
+  // The highest chunk id this topic held; kept across clear, detach and restore. A chunk below it takes a new id
+  // before gaining rows: a consumer's watermark may already be past it.
+  ChunkId newest_chunk_id_ever_ = 0;
   // Shared by every DataWriter of this topic.
   std::unordered_map<std::string, uint32_t> array_expansion_counts_;
+  // JSON text per field id, set by the plugin; ids are dense positions, so the key survives clear and reload.
+  std::unordered_map<FieldId, std::string> field_metadata_;
+  // JSON text of the topic, set by the plugin.
+  std::string topic_metadata_;
 };
 
 }  // namespace PJ

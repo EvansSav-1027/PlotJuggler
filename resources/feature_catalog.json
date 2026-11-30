@@ -12,7 +12,7 @@
     {
       "id": "command_line_data",
       "name": "Command-line data loading",
-      "summary": "Open data with repeatable -d / --datafile options or positional file paths. Files finish loading before an optional layout; explicit files replace the sources saved in that layout, and each dataset the layout names maps to one of them (the same file, then the same file name, then by position within each file format when the counts match), so its plots and derived series stay bound.",
+      "summary": "Open data with repeatable -d / --datafile options or positional file paths. Files finish loading before an optional layout; explicit files replace the sources saved in that layout, and each dataset the layout names maps to one of them (the same file, then the same file name, then by position within each file format when the counts match), so its plots and derived series stay bound. A file mapped to a source of the layout loads with that source's saved loader settings, without its loader dialog.",
       "entry_point": "Desktop command line: plotjuggler4 -d first.csv -d second.csv -l shared.pj4.xml; plotjuggler4 recording.csv",
       "evidence": "pj_app/src/main.cpp#datafile_option; pj_app/src/MainWindow.cpp#void MainWindow::loadAtStartup",
       "verified": "MainWindowStartupTest: multi-file ordering, source replacement, failure settlement and data-only startup"
@@ -44,10 +44,10 @@
     {
       "id": "layouts",
       "name": "Layouts",
-      "summary": "Save and reload the whole workspace: tabs, plots, custom topics and markers. When saving, the layout can be bound to the loaded data so that loading it opens the same files again and restarts the same streaming sources, without their connection dialog. A layout made for one dataset, loaded while several loaded datasets fit it, asks which ones to show; choosing several duplicates its tabs, one copy per dataset named after it, each curve in the same colour in every copy, the runs aligned to start together.",
+      "summary": "Save and reload the whole workspace: tabs, plots, custom topics and markers, and whether the left panel is shown. When saving, the layout can be bound to the loaded data so that loading it opens the same files again and restarts the same streaming sources, without their connection dialog. A layout made for one dataset, loaded while several loaded datasets fit it, asks which ones to show; choosing several duplicates its tabs, one copy per dataset named after it, each curve in the same colour in every copy, the runs aligned to start together.",
       "entry_point": "File → Save Layout... / Load Layout...; recent layouts: Sources panel → Recent layouts & files",
-      "evidence": "pj_app/src/MainWindow.cpp#tr(\"Load Layout...\"); pj_app/src/MainWindow.cpp#tr(\"Save Layout with Sources...\"); pj_app/src/ui/LeftPanel.ui#buttonRecentFiles; pj_app/src/MainWindow.cpp#void MainWindow::chooseLayoutDatasets; pj_app/src/ui/LayoutDatasetDialog.ui#listDatasets",
-      "verified": "2026-10-21 in-app on release-4.1 e275111c: File → Save Layout... / Load Layout... and Recent layouts & files; 2026-11-19 the dataset question and duplicated tabs: LayoutDatasetChoiceTest and the layout_dataset_choice QA regression"
+      "evidence": "pj_app/src/MainWindow.cpp#tr(\"Load Layout...\"); pj_app/src/MainWindow.cpp#tr(\"Save Layout with Sources...\"); pj_app/src/ui/LeftPanel.ui#buttonRecentFiles; pj_app/src/MainWindow.cpp#void MainWindow::chooseLayoutDatasets; pj_app/src/ui/LayoutDatasetDialog.ui#listDatasets; pj_app/src/MainWindow.cpp#left_panel_visible",
+      "verified": "2026-10-21 in-app on release-4.1 e275111c: File → Save Layout... / Load Layout... and Recent layouts & files; 2026-11-19 the dataset question and duplicated tabs: LayoutDatasetChoiceTest and the layout_dataset_choice QA regression; 2026-11-28 the left panel's visibility: MainWindowPanelGeometryTest, not checked in-app"
     },
     {
       "id": "extensions",

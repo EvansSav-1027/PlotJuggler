@@ -40,6 +40,7 @@ external agent ──stdio──> pj_mcp_relay.py (127.0.0.1:<port>) <──long
 | `McpServer` | `pj_app/src/mcp/` | The loopback endpoint on the GUI thread, the token table, the job table, revocation. The HTTP is hand-written ("Evidence"). Its transport-free half (`dispatch`) also answers what a relay link brings in (`handleRelayed`); in the browser only that half is built |
 | `McpBrowserLink` | `pj_app/src/mcp/` | The page side of the browser relay: long-polls the relay and feeds each message to `handleRelayed`. Plain `QNetworkAccessManager`, so the desktop runs it too (`--mcp-relay`, tests) |
 | `pj_mcp_relay.py` | `plotjuggler-agent/relay/` | The agent side of the browser relay: MCP over stdio, the page protocol over loopback HTTP, standard-library Python |
+| `McpSkills` | `pj_app/src/mcp/` (QtCore only) | The agent guide as an MCP skill (see [Skills](#skills)): the catalog built from the resources, and the answers to `skills/*` and `resources/*` that the server and the bridge both send |
 | `McpServerTools.cpp` | `pj_app/src/mcp/` | The app tools: calls into existing services and the public "agent control" block of `MainWindow.h`, plus `export_series`' file writer, which runs on a worker |
 | `McpEndpointHost` | `pj_app/src/mcp/McpServer.h` | The host side of `pj.mcp_endpoint.v1`, one per toolbox session |
 | `pj_agent_tools` | `pj_runtime/{include,src}/agent_tools/` (static lib, MIT) | The agent tools (`ToolRegistry`) over a `ToolContext` of SDK host views; no Qt Widgets, no app types |
@@ -68,6 +69,11 @@ Derived series hold numbers unless asked for text: `create_derived_series` takes
 `export_series`) refuse a string series with the reason (`agent_tools::textSeriesError`); the user sees one in a State
 Transitions panel. A formula, script series or filter takes one as an input: the script receives each value as a
 string, and the join check reads only its timestamps.
+
+A call that passes an argument its tool's `inputSchema.properties` does not declare, as `tools/list` publishes it for
+the caller's set, is refused with a tool error naming the arguments the tool takes (`mcp::undeclaredArgument`):
+dropped silently, a misspelt or invented one would leave the agent believing the call did what it asked. In the
+browser `open_file` also declares the `url` and `name` the relay adds.
 
 `ToolSet::kFull` serves the agent, app and job tools. `ToolSet::kAgentOnly` is used for plugin tokens: `tools/list`
 and the `initialize` instructions leave the app tools out, and calling one gets the unknown-tool error.
@@ -130,7 +136,10 @@ nanoseconds, so its CSV time column is exact; `format: "npy"` writes a numpy str
 field per series path, NaN before a series starts) that `numpy.load` reads much faster than `numpy.loadtxt` reads the
 CSV ("Evidence"), with no package beyond numpy. `add_filter` takes its class from `pj_scripting`'s
 `FilterCatalogue::standaloneClassScript`. `screenshot` composites each visible QRhi view's next presented frame
-(`grabPresentedFrame`) into the window grab, and replies when the frames arrive.
+(`grabPresentedFrame`) into the window grab, and replies when the frames arrive. `get_status`' `rendering` counts the
+`QEvent::UpdateRequest`s the main window handles (`McpServer::eventFilter`; each one paints and flushes its backing
+store, the swap included), so an agent can tell a window that stopped drawing from one that plays; floating docks are
+windows of their own and are not counted, and what the compositor then shows is out of its sight.
 
 ## Tokens and identity
 
@@ -282,6 +291,27 @@ table:
   the `kMaxEndedJobs` count (its own bound is `kMaxEndedTasks`).
 - **Not built:** `notifications/tasks` and its subscription (optional for a server), and `input_required`.
 - No client is known to implement the extension; only this repository's tests exercise it.
+
+## Skills
+
+PlotJuggler serves its agent guide itself, through the MCP Skills extension (`mcp::kSkillsExtension`,
+`io.modelcontextprotocol/skills`, SEP-2640), so the guide an agent reads always matches the build answering it.
+
+- **Content.** The skill is [`docs/agents/`](./agents/SKILL.md): `SKILL.md` (the workflow, frontmatter `name:
+  plotjuggler`) and every other `.md` page there at the same relative path, so the pages' links resolve inside the
+  skill. `pj_app/CMakeLists.txt` globs them into the Qt resources under `mcp::kSkillsResourceRoot`; `llms.txt`, the
+  web index, stays out. A page added there joins the skill at the next configure. A link from a page to anything
+  outside the folder is an absolute URL: a relative one would not resolve for an agent.
+- **Methods** (`mcp::skillsResponse`): `skills/list` (one page), `skills/get` by the `SKILL.md` URI, and
+  `resources/read` of any file as `skill://plotjuggler/<path>`. Each entry lists its files with their `sha256:` digest
+  and size, as the extension requires. `resources/list` lists the same files, so a client without the extension
+  (Codex, a Claude Code plan without MCP skills) still finds the guide, and the instructions name its URI.
+- **Who gets it.** The public token only (`ToolSet::kFull`, advertised by `lifecycleResult` with the `resources`
+  capability): the guide teaches the app tools, which a plugin token does not have. The bridge answers these methods
+  from its own binary, without asking an instance, so the guide is there before any PlotJuggler runs. The browser page
+  serves the same skill through its relay.
+- **Not built:** `resources/directory/read`, `notifications/resources/list_changed` (the catalog never changes while
+  the process runs) and resource subscriptions.
 
 ### Adding a job-capable tool
 
@@ -616,8 +646,8 @@ dock with no state).
   job's status, whose progress says the load completes) comes without waiting, and the job ends with the load's own
   outcome.
 - **The answer** is `loaded` and the warnings reported meanwhile (every "Layout" diagnostic at warning level or
-  above, such as a newer `pj4_version`, a data file that is gone, a relative path, curves the data lacks or a dataset
-  chosen for the layout, and a layout data file's "File Loader" load failure), each once; the apply failure's
+  above, such as a newer `pj4_version`, a data file that is gone, a relative path, curves the data lacks, a 2D/3D layer
+  skipped with its attribute and valid values, or a dataset chosen for the layout, and a layout data file's "File Loader" load failure), each once; the apply failure's
   summary, which quotes issues already reported, only when it is the sole reason. Or an error with the app's
   reasons. Diagnostics reach `QtDiagnosticBridge` queued: those posted before the load are delivered before the
   capture starts, those posted before its settle are delivered at the settle, where the capture ends, and the reply
@@ -629,8 +659,8 @@ dock with no state).
 ## The user comes first
 
 - While a modal dialog is open, only read-only tools run (`screenshot` and `widget_state` among them); the rest are
-  told to wait. `screenshot` takes no `tab`: a call that passes one is a tool error naming `plot_tab` / `scene_view`
-  `focus`.
+  told to wait. `screenshot` takes no `tab`: its description says to bring a tab forward with `plot_tab` /
+  `scene_view` `focus` first.
   The UI tools are the exception: they are the user, in a run that asked for them.
 - `unload_file` with dependent derived series waits for the user's answer to the prompt (the `cancelled` hook of
   `confirmAndRemoveDependentTransforms`), as a job: past `wait_s` the agent gets its job id. `load_layout` asks the
@@ -720,7 +750,11 @@ dock with no state).
     redaction and the sentinel (refused for a changed configuration), for a file and a stream.
     `ANamedExportNeedsItsExtension…`, `ANamedExportKeepsAFileThatAppearedWhileItRan`: the export guard.
 - `pj_app/tests/mcp_protocol_test.cpp` (runner `pj_app_unit_tests`): the HTTP and JSON-RPC gates, `redactSecrets` and
-  `restoreSecrets`, and `McpAnnotations`: every listed tool has a title, the four hints and described parameters.
+  `restoreSecrets`, `undeclaredArgument`, and `McpAnnotations`: every listed tool has a title, the four hints and
+  described parameters.
+- `pj_app/tests/mcp_skills_test.cpp` (runner `pj_app_unit_tests`): the skill's entry (name, sorted files, digests
+  and sizes that match what `resources/read` returns), refused URIs, `resources/list`, that every relative link
+  between the guide's pages resolves inside the skill, and that only the public token's handshake advertises it.
 - `pj_app/tests/mcp_bridge_test.cpp`: the bridge over stdio against the built app, and against a fake instance the
   test answers by hand (a cancellation forwarded while its call is in flight).
 - `plotjuggler-agent/tests/test_relay.py`: the relay against a fake page (routing, `open_file` serving, origins).
@@ -736,9 +770,9 @@ dock with no state).
 - A plugin token is not bound to the process the plugin spawned (see the trust boundary above).
 - The bridge forwards one call at a time, so two calls of one session overlap only as a background job plus a
   foreground call, and a `tasks/get` or `tasks/cancel` waits behind a call still in its `wait_s`.
-- The browser relay (`pj_mcp_relay.py`, in the `plotjuggler-agent` repository) does not forward notifications or the
-  `tasks/*` methods, nor pass on the page's extensions, so `notifications/cancelled` and MCP Tasks do not reach a page;
-  only the job tools do.
+- The browser relay (`pj_mcp_relay.py`, in the `plotjuggler-agent` repository) learns the page's capabilities only
+  when a page is connected at the handshake: a client that connects before its page does sees neither MCP Tasks nor
+  the skill until it reconnects.
 - The Assistant's Stop ends its agent CLI but not the jobs that turn left running: the plugin
   (`pj-official-plugins/toolbox_assistant_agent`) does not release its endpoint on Stop, which would revoke its token.
 - Protocol 2026-07-28 is spoken only as far as agents have needed: ordinary results carry no

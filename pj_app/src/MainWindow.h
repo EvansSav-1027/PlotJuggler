@@ -198,12 +198,15 @@ class MainWindow : public QMainWindow {
   // Loads explicit files, then applies the optional layout against their data (with no files, the layout reloads its
   // own sources without prompting). A failed or cancelled file aborts the layout and settles it false. Only an
   // attended (`interactive`) start may open dialogs: the batch question before two or more files load
-  // (BatchLoadDialog), the files' own, and the layout's dataset question.
+  // (BatchLoadDialog), the files' own, and the layout's dataset question. A file the layout maps to a source with a
+  // saved loader configuration loads with it instead of its dialog (the dialog opens only if the plugin refuses it).
   void loadAtStartup(const QStringList& data_files, const QString& layout_path, bool interactive);
-  // loadAtStartup's loads, once any batch question is answered. `load_batch`: null outside a batch. `compared`: the
-  // files checked in that question when a layout came with them (empty: the layout asks its own question).
+  // loadAtStartup's loads, once any batch question is answered. `layout_sources`: layoutSourcesOfFiles. `load_batch`:
+  // null outside a batch. `compared`: the files checked in that question when a layout came with them (empty: the
+  // layout asks its own question).
   void loadStartupFiles(
-      const QStringList& absolute_files, const QString& layout_path, bool interactive,
+      const QStringList& absolute_files, const QString& layout_path,
+      const QHash<QString, layout_xml::DataSourceRef>& layout_sources, bool interactive,
       const std::shared_ptr<LoadBatch>& load_batch, const QStringList& compared);
 
   // Startup step, before any layout restore: see CustomWidgetController::reviewUncleanShutdown. A
@@ -422,6 +425,10 @@ class MainWindow : public QMainWindow {
       return file_path.isEmpty() ? std::nullopt : std::optional<QDir>(QFileInfo(file_path).absoluteDir());
     }
   };
+  // The <fileInfo> of `doc` (read from `layout_dir`) each of `files` maps to, by the matching the layout's own load
+  // applies to them next (layout_xml::matchDatasetsToFiles); only sources that carry a loader configuration.
+  [[nodiscard]] static QHash<QString, layout_xml::DataSourceRef> layoutSourcesOfFiles(
+      QDomDocument doc, const QDir& layout_dir, const QStringList& files);
   // The layout file at `path`, parsed; nullopt with `error` when it cannot be read or does not parse, and then in
   // `failure_id` the diagnostic id of the step that failed (layout-open-failed, layout-parse-failed).
   [[nodiscard]] static std::optional<QDomDocument> readLayoutFile(
@@ -987,12 +994,14 @@ class MainWindow : public QMainWindow {
   /// Coalesces plot-owned intent changes into one binder rebuild on the event loop.
   void schedulePendingDisplayBindingRebuild();
   /// Settles every scene dock after a restore: dataset choice, a last pending retry, then the verdict
-  /// (permanent failure, unresolved blocking topics).
+  /// (unresolved blocking topics, skipped elements).
   struct SceneRestoreVerdict {
-    bool failed = false;
     QStringList blocking_topics;
+    bool skipped = false;  ///< a dock dropped an element since applyWorkspace began, already reported
   };
   [[nodiscard]] SceneRestoreVerdict settleSceneRestores();
+  /// A scene dock's restoreElementSkipped: a "Layout" warning naming the dock, counted for settleSceneRestores.
+  void reportSkippedSceneElement(const QWidget* scene_dock, const QString& line);
 
   int retryPendingSceneRestores(const std::vector<CatalogItem>& items);
   [[nodiscard]] QStringList unresolvedPendingSceneRestores();
@@ -1144,18 +1153,19 @@ class MainWindow : public QMainWindow {
   // datasets reload, or zoom and scroll map onto the old scene.
   void restoreSourceTimelineViewState(const QDomElement& element);
 
-  // <right_panel_state visible width style splitter_sizes/>, always emitted; the caller appends it.
+  // <right_panel_state width style splitter_sizes/>, always emitted; the caller appends it. The right panel's
+  // open/closed state is not saved.
   [[nodiscard]] QDomElement saveRightPanelState(QDomDocument& doc) const;
 
   // Missing or mismatched values are ignored. Never writes QSettings: a layout must not change the user's
   // defaults.
   void restoreRightPanelState(const QDomElement& element);
 
-  // <chrome_state main_splitter_sizes timeline_splitter_sizes/>. Panel open/closed state is not saved: it is a
-  // QSettings preference, not document state.
+  // <chrome_state main_splitter_sizes left_panel_visible/>. Only the left panel's open/closed state is saved; the
+  // bottom and right panels open as every launch opens them.
   [[nodiscard]] QDomElement saveChromeState(QDomDocument& doc) const;
 
-  // Missing or mismatched values are ignored; panel visibility is left as is.
+  // Missing or mismatched values are ignored: a layout without left_panel_visible leaves the left panel as it is.
   void restoreChromeState(const QDomElement& element);
 
   // Thin wrappers over pj_runtime's DerivedObjects, which owns the <data_processors> persistence. This one is
@@ -1589,6 +1599,8 @@ class MainWindow : public QMainWindow {
   // Trailing edge for scene docks' workspaceChanged: scrubbers emit per drag tick, and each undo push serializes
   // the whole workspace.
   QTimer scene_undo_debounce_;
+  // Scene elements skipped since applyWorkspace began; an exact restore fails on any.
+  int scene_restore_skips_ = 0;
   // Trailing edge, from the event loop, for a plugin's change to a history-owned derived node: one undo step per
   // burst, so an Apply that creates several nodes is undone at once.
   QTimer plugin_history_step_;

@@ -8,9 +8,7 @@
 #include <functional>
 #include <optional>
 #include <set>
-#include <tuple>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 #include "pj_base/builtin/plot_markers.hpp"
@@ -265,47 +263,37 @@ void AppSession::forEachVisibleRawRange(
   const DataReader reader = session_manager_->createReader();
   const ObjectStore& object_store = session_manager_->objectStore();
 
-  // Bounds come from the CATALOG-VISIBLE items per topic: the engine retains removed/trashed topics' data (append-only
+  // Bounds come from the topics the CATALOG shows: the engine retains removed/trashed topics' data (append-only
   // tombstones), and a hidden topic must not stretch the timeline even while sibling topics keep its dataset visible.
-  // Multi-field topics surface one catalog item per field; each underlying topic is bounded once.
-  std::unordered_set<TopicId> seen_topics;
-  std::unordered_set<uint32_t> seen_object_topics;
+  // One visit per topic, not per series: this runs on every ingest notification.
+  const CatalogModel::ShownTopics& shown = catalog_model_->shownTopics();
   std::unordered_map<DatasetId, bool> static_references;
-  for (const CatalogItem& item : catalog_model_->items()) {
-    auto [reference, inserted] = static_references.try_emplace(item.dataset_id, false);
+  const auto is_static_reference = [&](DatasetId dataset_id) {
+    auto [reference, inserted] = static_references.try_emplace(dataset_id, false);
     if (inserted) {
-      reference->second = session_manager_->isStaticReferenceDataset(item.dataset_id);
+      reference->second = session_manager_->isStaticReferenceDataset(dataset_id);
     }
-    if (reference->second) {
+    return reference->second;
+  };
+  for (const auto& [dataset_id, topic_id] : shown.scalar) {
+    if (is_static_reference(dataset_id)) {
       continue;
     }
-    Timestamp raw_min = 0;
-    Timestamp raw_max = 0;
-    if (const ScalarFieldPayload* scalar = asScalarField(item)) {
-      if (!seen_topics.insert(scalar->topic_id).second) {
-        continue;
-      }
-      const auto metadata = reader.getMetadata(scalar->topic_id);
-      if (!metadata.has_value() || metadata->total_row_count == 0) {
-        continue;
-      }
-      raw_min = metadata->time_range_min;
-      raw_max = metadata->time_range_max;
-    } else if (const ObjectTopicPayload* object = asObjectTopic(item)) {
-      if (!seen_object_topics.insert(object->object_topic_id.id).second) {
-        continue;
-      }
-      // A marker set or an on-demand result is host-published off the data clock (a finding sits at
-      // kFindingTimestamp): it never stretches a range.
-      if (object_store.entryCount(object->object_topic_id) == 0 ||
-          isOffClockTopic(object_store.descriptor(object->object_topic_id))) {
-        continue;
-      }
-      std::tie(raw_min, raw_max) = object_store.timeRange(object->object_topic_id);
-    } else {
+    const auto metadata = reader.getMetadata(topic_id);
+    if (!metadata.has_value() || metadata->total_row_count == 0) {
       continue;
     }
-    visit(item.dataset_id, raw_min, raw_max);
+    visit(dataset_id, metadata->time_range_min, metadata->time_range_max);
+  }
+  for (const auto& [dataset_id, object_topic_id] : shown.object) {
+    // A marker set or an on-demand result is host-published off the data clock (a finding sits at
+    // kFindingTimestamp): it never stretches a range.
+    if (is_static_reference(dataset_id) || object_store.entryCount(object_topic_id) == 0 ||
+        isOffClockTopic(object_store.descriptor(object_topic_id))) {
+      continue;
+    }
+    const auto [raw_min, raw_max] = object_store.timeRange(object_topic_id);
+    visit(dataset_id, raw_min, raw_max);
   }
 }
 
@@ -354,7 +342,8 @@ std::optional<DisplaySeconds> AppSession::recomputeRange() {
   });
   // A reloading dataset is empty until its refill closes: without its held extent the range would shrink to the other
   // datasets and clamp the playhead there for good. One removed or merged away meanwhile no longer counts.
-  const std::vector<DatasetId> shown = catalog_model_->datasetIds();
+  const std::vector<DatasetId> shown =
+      refill_held_raw_ranges_.empty() ? std::vector<DatasetId>{} : catalog_model_->datasetIds();
   for (const auto& [dataset_id, raw] : refill_held_raw_ranges_) {
     if (!session_manager_->refillOpen(dataset_id) || std::find(shown.begin(), shown.end(), dataset_id) == shown.end()) {
       continue;
@@ -368,12 +357,12 @@ std::optional<DisplaySeconds> AppSession::recomputeRange() {
   if (!new_min) {
     // Static references alone have no transport. Otherwise keep the range across a transient empty while a replacing
     // reload detaches its chunks, so playback does not pause or flicker mid-load.
-    const auto items = catalog_model_->items();
-    const bool only_references =
-        !items.empty() && std::all_of(items.begin(), items.end(), [&](const CatalogItem& item) {
-          return session_manager_->isStaticReferenceDataset(item.dataset_id);
-        });
-    if (catalog_model_->isEmpty() || only_references) {
+    // An empty catalog counts as references only.
+    bool only_references = true;
+    catalog_model_->forEachItem([&](const CatalogItem& item) {
+      only_references = only_references && session_manager_->isStaticReferenceDataset(item.dataset_id);
+    });
+    if (only_references) {
       resetPlaybackToEmpty();
     }
     return std::nullopt;

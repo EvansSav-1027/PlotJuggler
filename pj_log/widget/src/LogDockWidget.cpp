@@ -13,8 +13,9 @@
 #include <utility>
 
 #include "pj_base/builtin/log.hpp"
+#include "pj_base/sdk/dataset_qualified_name.hpp"
+#include "pj_datastore/log_entries.hpp"
 #include "pj_log/LogView.h"
-#include "pj_runtime/CanonicalObjectPayload.h"
 #include "pj_runtime/CatalogModel.h"
 #include "pj_runtime/PlaybackEngine.h"
 #include "pj_runtime/SessionManager.h"
@@ -31,27 +32,134 @@ constexpr auto kTopicTag = "topic"_L1;
 constexpr auto kHiddenTopicTag = "hidden_topic"_L1;
 
 bool isLogTopic(const ObjectStore& objects, ObjectTopicId topic_id) {
-  return objectTypeFromMetadata(objects.descriptor(topic_id).metadata_json) == sdk::BuiltinObjectType::kLog;
+  return objectTypeFromMetadata(objects.descriptor(topic_id).metadata_json) == sdk::BuiltinObjectType::kLog &&
+         objects.logView(topic_id).has_value();
 }
 
 LogLevel levelOf(sdk::Log::Level level) {
   return level <= sdk::Log::Level::kFatal ? static_cast<LogLevel>(level) : LogLevel::kUnknown;
 }
 
-struct ParsedLogState {
-  LogViewState view;
-  std::vector<SavedSeriesPath> topics;
+/// One topic's rows in the ObjectStore, keyed by their UIDs. Each read takes a LogSeriesView (a batch takes one for all
+/// its reads), so the panel never holds the series lock across event-loop turns.
+class StoreLogSource final : public LogRowSource {
+ public:
+  StoreLogSource(const ObjectStore& objects, ObjectTopicId id, DisplayOffset offset)
+      : objects_(objects), id_(id), offset_(offset) {}
+
+  [[nodiscard]] size_t size() const override {
+    size_t size = 0;
+    read([&size](const LogEntries& entries) { size = entries.size(); });
+    return size;
+  }
+  [[nodiscard]] uint64_t key(size_t index) const override {
+    uint64_t key = 0;
+    read([&](const LogEntries& entries) { key = entries.uidAt(index).value; });
+    return key;
+  }
+  [[nodiscard]] std::optional<size_t> find(uint64_t key, size_t hint) const override {
+    std::optional<size_t> index;
+    read([&](const LogEntries& entries) {
+      index = hint < entries.size() && entries.uidAt(hint).value == key ? std::optional(hint)
+                                                                        : entries.indexOfUid(SequentialUID{key});
+    });
+    return index;
+  }
+  [[nodiscard]] std::vector<size_t> indicesAfter(uint64_t after) const override {
+    std::vector<size_t> indices;
+    read([&](const LogEntries& entries) { indices = entries.indicesAfterUid(SequentialUID{after}); });
+    return indices;
+  }
+  [[nodiscard]] double time(size_t index) const override {
+    double time = 0.0;
+    read([&](const LogEntries& entries) {
+      time = toAxisDouble(rawToDisplaySecondsAtOrAfter(entries.timestamps()[index], offset_));
+    });
+    return time;
+  }
+  [[nodiscard]] LogLevel level(size_t index) const override {
+    LogLevel level = LogLevel::kUnknown;
+    read([&](const LogEntries& entries) { level = levelOf(entries.level(index)); });
+    return level;
+  }
+  [[nodiscard]] uint32_t sourceId(size_t index) const override {
+    uint32_t id = 0;
+    read([&](const LogEntries& entries) { id = entries.sourceId(index); });
+    return id;
+  }
+  [[nodiscard]] uint32_t categoryId(size_t index) const override {
+    uint32_t id = 0;
+    read([&](const LogEntries& entries) { id = entries.categoryId(index); });
+    return id;
+  }
+  [[nodiscard]] int64_t ownStamp(size_t index) const override {
+    int64_t stamp = 0;
+    read([&](const LogEntries& entries) { stamp = entries.ownStamp(index); });
+    return stamp;
+  }
+  [[nodiscard]] std::string dictionaryText(uint32_t id) const override {
+    std::string text;
+    read([&](const LogEntries& entries) { text = std::string(entries.dictionaryText(id)); });
+    return text;
+  }
+  void messages(size_t first, size_t count, const MessageSink& sink) const override {
+    read([&](const LogEntries& entries) { entries.messages(first, count, sink); });
+  }
+  void batch(const std::function<void()>& body) const override {
+    if (in_batch_) {
+      body();
+      return;
+    }
+    auto view = objects_.logView(id_);
+    pinned_ = view ? &**view : nullptr;
+    in_batch_ = true;
+    struct Unpin {
+      const StoreLogSource* self;
+      ~Unpin() {
+        self->pinned_ = nullptr;
+        self->in_batch_ = false;
+      }
+    } unpin{this};
+    body();
+  }
+
+ private:
+  template <typename F>
+  void read(F&& f) const {
+    if (in_batch_) {
+      if (pinned_ != nullptr) {
+        f(*pinned_);
+      }
+      return;
+    }
+    if (auto view = objects_.logView(id_)) {
+      f(**view);
+    }
+  }
+
+  const ObjectStore& objects_;
+  ObjectTopicId id_;
+  DisplayOffset offset_;
+  mutable const LogEntries* pinned_ = nullptr;
+  mutable bool in_batch_ = false;
 };
 
-// Tolerated: an empty or unparsable dataset_id reads as 0, an unqualified topic.
-SavedSeriesPath readTopic(const QDomElement& child) {
-  SavedSeriesPath saved;
+struct ParsedLogState {
+  LogViewState view;
+  std::vector<LogDockWidget::SavedTopic> topics;
+};
+
+// Tolerated: an empty or unparsable dataset_id reads as 0, an unqualified topic; a bad hidden as shown.
+LogDockWidget::SavedTopic readTopic(const QDomElement& child) {
+  LogDockWidget::SavedTopic topic;
+  SavedSeriesPath& saved = topic.saved;
   saved.topic = readXmlText(child, u"topic"_s);
   (void)readXmlInt<uint32_t>(
       child, u"dataset_id"_s, 0, 0, std::numeric_limits<uint32_t>::max(), saved.dataset_id, XmlBadValue::kTolerate);
   saved.dataset_source = readXmlText(child, u"dataset_source"_s);
   saved.dataset_path = readXmlText(child, u"dataset_path"_s);
-  return saved;
+  (void)readXmlBool(child, u"hidden"_s, false, topic.hidden, XmlBadValue::kTolerate);
+  return topic;
 }
 
 const QStringList& levelKeys() {
@@ -66,9 +174,9 @@ const QStringList& levelKeys() {
 }
 
 // The one reader of a <log> payload, for xmlLoadState and xmlValidateState. Every attribute is read through a
-// reporting reader, and under a recorder the children's too when the payload has none of that tag, so a state without
-// topics still lists what a topic accepts. Tolerated, and noted as rejections: an unknown level key (ignored), a
-// future_rows other than "grey" (it hides) and an unparsable dataset_id (0).
+// reporting reader, and under a recorder a topic's too, so a state without topics still lists what a topic accepts.
+// Tolerated, and noted as rejections: an unknown level key (ignored), a future_rows other than "grey" (it hides), an
+// unparsable dataset_id (0) and a hidden other than true/false (shown).
 std::optional<ParsedLogState> parseLogState(const QDomElement& element) {
   if (element.tagName() != kPayloadTag) {
     XmlOptionsRecorder::noteRejection(element, {}, u"expected a <log> element"_s);
@@ -102,18 +210,19 @@ std::optional<ParsedLogState> parseLogState(const QDomElement& element) {
   (void)readXmlEnum(element, u"future_rows"_s, {u"grey"_s, u"hide"_s}, u"hide"_s, future_rows, XmlBadValue::kTolerate);
   state.show_future = future_rows == u"grey"_s;
 
+  QStringList hidden_names;
   for (QDomElement hidden = element.firstChildElement(kHiddenTopicTag); !hidden.isNull();
        hidden = hidden.nextSiblingElement(kHiddenTopicTag)) {
-    state.hidden_topics.append(readXmlText(hidden, u"topic"_s));
+    hidden_names.append(readXmlText(hidden, u"topic"_s));
   }
   for (QDomElement child = element.firstChildElement(kTopicTag); !child.isNull();
        child = child.nextSiblingElement(kTopicTag)) {
-    parsed.topics.push_back(readTopic(child));
+    LogDockWidget::SavedTopic& topic = parsed.topics.emplace_back(readTopic(child));
+    topic.hidden = topic.hidden || hidden_names.contains(topic.saved.topic);
   }
 
   if (XmlOptionsRecorder::active()) {
     QDomDocument schema;
-    readXmlText(schema.createElement(kHiddenTopicTag), u"topic"_s);
     (void)readTopic(schema.createElement(kTopicTag));
   }
   return parsed;
@@ -139,9 +248,14 @@ LogDockWidget::LogDockWidget(SessionManager* session, CatalogModel* catalog, Pla
   connect(view_, &LogView::seekRequested, playback_, [this](double time) {
     playback_->setCurrentTime(displaySeconds(time));
   });
-  // A topic saved against a dataset that had not loaded yet binds the moment its items surface.
-  connect(catalog_, &CatalogModel::itemsAdded, this, &LogDockWidget::retryPending);
-  connect(catalog_, &CatalogModel::itemsChanged, this, &LogDockWidget::retryPending);
+  // A topic saved against a dataset that had not loaded yet binds the moment its items surface; a dataset renamed
+  // relabels its qualified topics.
+  const auto on_items = [this]() {
+    relabel();
+    retryPending();
+  };
+  connect(catalog_, &CatalogModel::itemsAdded, this, on_items);
+  connect(catalog_, &CatalogModel::itemsChanged, this, on_items);
   connect(catalog_, &CatalogModel::itemsRemoved, this, [this]() { entries_landed_.request(); });
   connect(catalog_, &CatalogModel::cleared, this, [this]() { entries_landed_.request(); });
   const auto on_offset_changed = [this]() {
@@ -206,7 +320,7 @@ SavedSeriesPath LogDockWidget::savedIdentity(DatasetId dataset_id, const QString
   };
 }
 
-bool LogDockWidget::addTopic(ObjectTopicId topic_id) {
+bool LogDockWidget::addTopic(ObjectTopicId topic_id, bool hidden) {
   const ObjectStore& objects = session_->objectStore();
   if (shows(topic_id) || !isLogTopic(objects, topic_id)) {
     return false;
@@ -216,55 +330,47 @@ bool LogDockWidget::addTopic(ObjectTopicId topic_id) {
       Topic{
           .id = topic_id,
           .saved = savedIdentity(descriptor.dataset_id, QString::fromStdString(descriptor.topic_name)),
-          .cursor = {},
           .identity = {}});
-  view_->setTopicLabel(topic_id.id, topic.saved.topic);
+  view_->setTopicHidden(topic_id.id, hidden);
+  relabel();
   loadTopic(topic, /*full=*/true);
   return true;
 }
 
-void LogDockWidget::loadTopic(Topic& topic, bool full) {
+void LogDockWidget::relabel() {
+  for (const Topic& topic : topics_) {
+    const auto named = [&topic](const Topic& other) { return other.saved.topic == topic.saved.topic; };
+    const bool shared = std::ranges::count_if(topics_, named) > 1;
+    const auto qualified = [&] {
+      const QString dataset = catalog_->datasetLabel(topic.saved.dataset_id).value_or(topic.saved.dataset_source);
+      return QString::fromStdString(sdk::qualifiedSeriesName(dataset.toStdString(), topic.saved.topic.toStdString()));
+    };
+    view_->setTopicLabel(topic.id.id, shared ? qualified() : topic.saved.topic);
+  }
+}
+
+bool LogDockWidget::loadTopic(Topic& topic, bool full) {
   const ObjectStore& objects = session_->objectStore();
-  // Read before the drain: a change racing in between shows up as a new identity on the next update.
-  const OrderedEntries::ContentIdentity identity = objects.contentIdentity(topic.id);
-  if (!full && identity == topic.identity) {
-    return;
-  }
-  // Inserts, late ones included, and front evictions keep `removal`: every entry they add lies after the cursor, and
-  // the rows the store evicted stay. A removed, replaced or shifted entry may be one the view holds.
-  full = full || identity.removal != topic.identity.removal;
-  topic.identity = identity;
-  if (full) {
-    topic.cursor = SequentialUID{};
-  }
-  std::vector<ResolvedObjectEntry> entries = objects.drainNewSince(topic.id, topic.cursor);
-  std::erase_if(entries, [](const ResolvedObjectEntry& entry) { return entry.fetch_failed; });
-  // Arrival order; the view wants time order.
-  std::ranges::stable_sort(entries, {}, &ResolvedObjectEntry::timestamp);
-  const DisplayOffset offset = session_->displayOffset(topic.saved.dataset_id);
-  std::vector<LogEntry> rows;
-  rows.reserve(entries.size());
-  const auto add_row = [&rows, offset](const ResolvedObjectEntry& entry, Expected<sdk::BuiltinObject> object) {
-    const sdk::Log* log = object ? object->get<sdk::Log>() : nullptr;
-    if (log == nullptr) {
-      return;  // an entry its parser rejects shows nothing
-    }
-    rows.push_back(
-        LogEntry{
-            .time = toAxisDouble(rawToDisplaySecondsAtOrAfter(entry.timestamp, offset)),
-            .stamp_ns = log->timestamp_ns,
-            .level = levelOf(log->level),
-            .source = log->source,
-            .category = log->category,
-            .message = log->message,
-        });
-  };
-  decodeStoredObjects(*session_, topic.id, sdk::BuiltinObjectType::kLog, entries, add_row);
-  if (full) {
-    view_->replaceEntries(topic.id.id, std::move(rows));
+  OrderedEntries::ContentIdentity identity;
+  if (auto view = objects.logView(topic.id)) {
+    identity = (**view).contentIdentity();
   } else {
-    view_->appendEntries(topic.id.id, std::move(rows));
+    return false;  // no longer stored as a log
   }
+  if (!full && identity == topic.identity) {
+    return true;
+  }
+  // A removal, a shift or a re-UID (a merge, a reload) moves rows the update cannot follow: index the topic anew.
+  full = full || identity.removal != topic.identity.removal;
+  auto source = std::make_shared<StoreLogSource>(objects, topic.id, session_->displayOffset(topic.saved.dataset_id));
+  if (full) {
+    view_->setTopicRows(topic.id.id, std::move(source));
+  } else {
+    view_->updateTopicRows(topic.id.id, std::move(source));
+  }
+  // Taken before the rows were read: a change in between shows as a new identity next update.
+  topic.identity = identity;
+  return true;
 }
 
 void LogDockWidget::refresh() {
@@ -272,32 +378,35 @@ void LogDockWidget::refresh() {
   const ObjectStore& objects = session_->objectStore();
   bool changed = false;
   for (auto it = topics_.begin(); it != topics_.end();) {
-    if (objects.isTopic(it->id, it->saved.dataset_id, it->saved.topic.toStdString())) {
-      loadTopic(*it, full);
-      ++it;
-      continue;
+    // A merge reparents a topic only its consumed dataset had: it stays shown, under the anchor's identity.
+    const std::optional<DatasetId> holder = session_->dataEngine().mergeDestination(it->saved.dataset_id);
+    if (holder && objects.isTopic(it->id, *holder, it->saved.topic.toStdString())) {
+      if (*holder != it->saved.dataset_id) {
+        it->saved = savedIdentity(*holder, it->saved.topic);
+        changed = true;
+      }
+      if (loadTopic(*it, full)) {
+        ++it;
+        continue;
+      }
     }
-    // Removed, reparented by a merge or reissued: wait for it by the identity it was shown with, as a restore does;
-    // its dataset may be gone already.
-    if (std::ranges::find(pending_, it->saved) == pending_.end()) {
-      pending_.push_back(it->saved);
-    }
+    // Removed, folded by a merge into the anchor's topic of its name, or reissued: wait for it by the identity it was
+    // shown with, as a restore does; the resolver follows a merge, and its dataset may be gone already.
+    keepPending({.saved = it->saved, .hidden = view_->topicHidden(it->id.id)});
     view_->removeTopic(it->id.id);
     it = topics_.erase(it);
     changed = true;
   }
   if (changed) {
+    relabel();
     retryPending();
     emit topicsChanged();
   }
 }
 
 void LogDockWidget::addPendingTopic(DatasetId dataset_id, const QString& topic_name) {
-  SavedSeriesPath pending = savedIdentity(dataset_id, topic_name);
-  if (tryResolve(pending)) {
-    emit topicsChanged();
-  } else if (std::ranges::find(pending_, pending) == pending_.end()) {
-    pending_.push_back(std::move(pending));
+  SavedTopic pending{.saved = savedIdentity(dataset_id, topic_name)};
+  if (tryResolve(pending) || keepPending(std::move(pending))) {
     emit topicsChanged();
   }
 }
@@ -313,7 +422,13 @@ void LogDockWidget::discardDataset(DatasetId dataset_id) {
 }
 
 void LogDockWidget::discardIf(const std::function<bool(const SavedSeriesPath&)>& matches) {
-  bool changed = std::erase_if(pending_, matches) > 0;
+  // A pending topic is matched by the dataset it resolves to: its saved id may be its saved session's (another file's
+  // here) or one a merge consumed.
+  bool changed = std::erase_if(pending_, [this, &matches](const SavedTopic& pending) {
+                   SavedSeriesPath resolved = pending.saved;
+                   resolved.dataset_id = resolveDataset(pending.saved).value_or(0);
+                   return matches(resolved);
+                 }) > 0;
   for (auto it = topics_.begin(); it != topics_.end();) {
     if (!matches(it->saved)) {
       ++it;
@@ -324,6 +439,7 @@ void LogDockWidget::discardIf(const std::function<bool(const SavedSeriesPath&)>&
     changed = true;
   }
   if (changed) {
+    relabel();
     emit topicsChanged();
   }
 }
@@ -333,7 +449,8 @@ std::optional<DatasetId> LogDockWidget::resolveDataset(const SavedSeriesPath& sa
       .id;
 }
 
-bool LogDockWidget::tryResolve(const SavedSeriesPath& pending) {
+bool LogDockWidget::tryResolve(const SavedTopic& saved_topic) {
+  const SavedSeriesPath& pending = saved_topic.saved;
   if (pending.topic.isEmpty()) {
     return false;
   }
@@ -348,12 +465,20 @@ bool LogDockWidget::tryResolve(const SavedSeriesPath& pending) {
     topic_id = session_->objectStore().findTopic(*dataset, pending.topic.toStdString());
   }
   // A topic shown already is resolved: waiting for it would hold its demand and save it twice.
-  return topic_id.has_value() && (shows(*topic_id) || addTopic(*topic_id));
+  return topic_id.has_value() && (shows(*topic_id) || addTopic(*topic_id, saved_topic.hidden));
+}
+
+bool LogDockWidget::keepPending(SavedTopic topic) {
+  if (std::ranges::find(pending_, topic.saved, &SavedTopic::saved) != pending_.end()) {
+    return false;
+  }
+  pending_.push_back(std::move(topic));
+  return true;
 }
 
 void LogDockWidget::retryPending() {
   // No signal while pending_ is being erased from: a slot reading it would see it half done.
-  if (std::erase_if(pending_, [this](const SavedSeriesPath& pending) { return tryResolve(pending); }) > 0) {
+  if (std::erase_if(pending_, [this](const SavedTopic& pending) { return tryResolve(pending); }) > 0) {
     emit topicsChanged();
   }
 }
@@ -380,9 +505,9 @@ std::vector<std::pair<DatasetId, ObjectTopicId>> LogDockWidget::displayedObjectT
 
 std::vector<LogDockWidget::PendingDemand> LogDockWidget::pendingDemands() const {
   std::vector<PendingDemand> out;
-  for (const SavedSeriesPath& pending : pending_) {
+  for (const SavedTopic& pending : pending_) {
     // The dataset tryResolve() would bind to, so the demand starts the source the topic will come from.
-    PendingDemand demand{pending.topic, resolveDataset(pending)};
+    PendingDemand demand{pending.saved.topic, resolveDataset(pending.saved)};
     if (std::ranges::find(out, demand) == out.end()) {
       out.push_back(std::move(demand));
     }
@@ -392,13 +517,13 @@ std::vector<LogDockWidget::PendingDemand> LogDockWidget::pendingDemands() const 
 
 bool LogDockWidget::hasPendingTopic(const QString& topic_name) const {
   return std::ranges::any_of(
-      pending_, [&topic_name](const SavedSeriesPath& pending) { return pending.topic == topic_name; });
+      pending_, [&topic_name](const SavedTopic& pending) { return pending.saved.topic == topic_name; });
 }
 
 QStringList LogDockWidget::unresolvedRestores() const {
   QStringList topics;
-  for (const SavedSeriesPath& pending : pending_) {
-    topics.append(pending.topic);
+  for (const SavedTopic& pending : pending_) {
+    topics.append(pending.saved.topic);
   }
   return topics;
 }
@@ -418,25 +543,23 @@ QDomElement LogDockWidget::xmlSaveState(QDomDocument& doc) const {
   root.setAttribute(u"text_filter"_s, state.text);
   root.setAttribute(u"future_rows"_s, state.show_future ? u"grey"_s : u"hide"_s);
 
-  const auto append_topic = [&doc, &root](const SavedSeriesPath& saved) {
+  const auto append_topic = [&doc, &root](const SavedSeriesPath& saved, bool hidden) {
     QDomElement topic = doc.createElement(kTopicTag);
     topic.setAttribute(u"dataset_id"_s, QString::number(saved.dataset_id));
     topic.setAttribute(u"dataset_source"_s, saved.dataset_source);
     topic.setAttribute(u"dataset_path"_s, saved.dataset_path);
     topic.setAttribute(u"topic"_s, saved.topic);
+    if (hidden) {
+      topic.setAttribute(u"hidden"_s, u"true"_s);
+    }
     root.appendChild(topic);
   };
   for (const Topic& topic : topics_) {
-    append_topic(topic.saved);
+    append_topic(topic.saved, view_->topicHidden(topic.id.id));
   }
   // Unresolved topics ride along verbatim: a save without their dataset loaded must not forget them.
-  for (const SavedSeriesPath& pending : pending_) {
-    append_topic(pending);
-  }
-  for (const QString& hidden : state.hidden_topics) {
-    QDomElement element = doc.createElement(kHiddenTopicTag);
-    element.setAttribute(u"topic"_s, hidden);
-    root.appendChild(element);
+  for (const SavedTopic& pending : pending_) {
+    append_topic(pending.saved, pending.hidden);
   }
   return root;
 }
@@ -457,9 +580,9 @@ bool LogDockWidget::xmlLoadState(const QDomElement& element) {
   }
   topics_.clear();
   pending_.clear();
-  for (const SavedSeriesPath& saved : parsed->topics) {
-    if (!tryResolve(saved) && std::ranges::find(pending_, saved) == pending_.end()) {
-      pending_.push_back(saved);
+  for (const SavedTopic& saved : parsed->topics) {
+    if (!tryResolve(saved)) {
+      keepPending(saved);
     }
   }
   emit topicsChanged();

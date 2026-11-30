@@ -135,8 +135,10 @@ does not link it.
   apart). `resolveDatasetIdentity(id, source, path)` never guesses by load order: exact
   live id (trusted only while the saved qualifiers agree) → unique full-path match →
   unique source-name match → reject with `DatasetIdentityResolution::ambiguous` (a nullopt
-  id with `ambiguous=false` means "not loaded yet"). `resolveObjectDatasetIdentity` adds
-  an object-topic-name tiebreak for same-file fan-out siblings.
+  id with `ambiguous=false` means "not loaded yet"). A match a merge consumed resolves to
+  the anchor now holding its data (`DataEngine::mergeDestination`), so every holder of a
+  saved identity follows a merge with no per-widget hook. `resolveObjectDatasetIdentity` adds an object-topic-name tiebreak for
+  same-file fan-out siblings.
 - **Token-addressed progressive ingest.** `beginIngest(DatasetId, label, total,
   cancellable, cancel_fn)` returns an `IngestToken` (`quint64`; 0 = invalid). A new
   `beginIngest` on a dataset supersedes the prior token: the old token's later
@@ -194,6 +196,17 @@ does not link it.
 
 ### Catalog and demand
 
+- **`CatalogModel` rebuilds**: `rebuildFromDatastore` derives every item anew and diffs the result against the items
+  before. `rebuildIfChanged`, the one a commit triggers, edits the items in place, so its cost follows the topics that
+  changed and not the catalog: per scalar topic it keeps a hash of everything the topic's items come from
+  (`scalarTopicSourceHash`) and their keys, and re-derives only the topics whose hash moved. Anything else that edits
+  the items (a removal, a clear) makes the next rebuild derive everything again.
+- **`CatalogModel` rebuild timing**: a commit (`samplesIngested`) rebuilds at once, except while a progressive ingest
+  is open (`SessionManager::hasActiveIngests`): then a non-live commit, from any producer, inside the gap after the
+  last rebuild arms a single-shot timer for the one rebuild left waiting. The gap scales with the last rebuild's cost,
+  capped (`Impl::recordRebuildCost`). Load completion rebuilds synchronously, so the final catalog never waits on the
+  timer. The playback range covers only listed items, so `MainWindow` also recomputes it when items are added. The
+  range scans of each progress tick visit each topic once, from `CatalogModel::shownTopics()`.
 - **`CatalogModel` demand surface**: advertised-but-unsubscribed placeholders
   (`setAdvertisedTopics`, data-less rows real data supersedes) and the per-dataset
   `setPerTopicPauseCapable` / `isPerTopicPauseCapable` flag, set by `pj_app`'s
@@ -289,6 +302,11 @@ does not link it.
   only for the call. Carrying the binding on every message lets a recording started
   mid-stream capture topics subscribed long before it. A `kPureLazy` push fetches no bytes
   and is counted in `recordTapSkippedLazy()` instead.
+- **kLog topics.** A topic whose parser produces kLog registers with the canonical kLog metadata only and is always
+  eager, whatever the ingest policy: the host decodes each message through the parser once, after the taps, and
+  pushes the canonical log owned, so the store keeps `LogEntries` and no wire bytes. A message that does not decode to
+  a log is skipped, counted in `logDecodeFailures()` (not `ingestCallbackFailures()`, which vetoes a capture) and
+  warned once per topic.
 - `setDiagnosticSink` forwards the plugin's WARNING/ERROR reports (cap and threading in the
   header).
 
@@ -484,13 +502,11 @@ The optional settings store (SDK `SettingsStoreService` / `SettingsView`; host s
   `out_total`, saturated at `UINT32_MAX`), and stops delivering as soon as the sink returns false. The sink runs under
   the engine lock for scalar reads. `inputs_changed`, `config_changed` and `report_message` go to the `Callbacks`
   given at construction. Qt-free; one instance per panel, must outlive the `WidgetHandle` bound to it.
-- **`CanonicalObjectPayload`.** `decodeStoredObjects(session, topic, type, entries, sink)` decodes stored object
-  entries into `sdk::BuiltinObject`s, taking the topic's parser binding once per call: through the topic's parser under its per-topic lock (`decodeObjectEntry`) when one is bound
-  (the store holds the wire message, e.g. ROS CDR), else from the canonical bytes; a log's own stamp is moved by the
-  entry's `payload_stamp_shift`, so a time-shifted merge keeps it on the dataset clock. The built-in Log panel reads
-  logs through it. `canonicalObjectPayload(session, topic, type, entry)` gives the bytes a Widget plugin receives: with
-  no parser and no stamp shift the stored bytes are already canonical and pass through untouched (anchor included);
-  otherwise the decoded object is re-serialized with the SDK's `serializeBuiltinObject`. `canonicalObjectEncoder(session)` wraps it as the `ObjectPayloadEncoder` both delivery
+- **`CanonicalObjectPayload`.** The bytes a Widget plugin receives for a stored object entry: with no parser bound
+  and no stamp shift the stored bytes are already canonical and pass through untouched (anchor included); otherwise
+  the entry is decoded through the topic's parser under its per-topic lock (`decodeObjectEntry`), a log's own stamp is
+  moved by the entry's `payload_stamp_shift` (so a time-shifted merge keeps it on the dataset clock), and the object
+  is re-serialized with the SDK's `serializeBuiltinObject`. `canonicalObjectEncoder(session)` wraps it as the `ObjectPayloadEncoder` both delivery
   paths of a panel use: `WidgetRuntimeHost` (history) and `pj_custom_widgets`' `fetchObjectPayload` (the current
   value, encoded once per entry the wire shows). A decode or serialization failure is an error, which history skips
   and the current value turns into no value.

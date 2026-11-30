@@ -265,7 +265,9 @@ class SessionManager : public QObject {
   ///  2. exactly one dataset whose registered path (and source label) matches;
   ///  3. without a path, exactly one source-label match.
   /// Several candidates at 2 or 3 return `{nullopt, ambiguous=true}`. An id with neither source nor path is valid
-  /// only while that exact id exists; otherwise it resolves to nothing (not ambiguous).
+  /// only while that exact id exists; otherwise it resolves to nothing (not ambiguous). A match a merge consumed
+  /// resolves to the dataset now holding its data (DataEngine::mergeDestination): the consumed one stays registered,
+  /// empty, with its name and path, so every holder of a saved identity follows the merge.
   [[nodiscard]] DatasetIdentityResolution resolveDatasetIdentity(
       DatasetId saved_id, const QString& saved_source, const QString& saved_path = {}) const;
 
@@ -411,12 +413,12 @@ class SessionManager : public QObject {
 
   // Begins a transactional in-place refill of `dataset_id` that keeps its ids, so bound plot adapters stay valid and
   // the refill writes back into the same ids. On return, on the GUI thread with no event loop, it has:
-  //   1) emitted datasetAboutToBeReplaced (adapters drop cached TopicChunk*),
+  //   1) emitted datasetAboutToBeReplaced (adapters drop their caches of the old values),
   //   2) detached (moved aside, not freed) the scalar chunks and object entries, sharing each prior object topic's
   //      parser slot,
   //   3) notifyIngest(<the dataset's topic ids>, live=false), so the UI shows it empty.
-  // 1 before 2, or cached chunk pointers dangle. The caller commit()s the guard on success (or to keep a partial
-  // load); otherwise its destructor rolls back to the exact prior data.
+  // 1 before 2, or an adapter keeps serving the detached data. The caller commit()s the guard on success (or to keep a
+  // partial load); otherwise its destructor rolls back to the exact prior data.
   [[nodiscard]] RefillGuard beginRefill(PJ::DatasetId dataset_id);
   /// True from beginRefill until the dataset's guard commits or rolls back. Meanwhile the dataset's earliest-sample pin
   /// is held (a static reference's is dropped instead), so emptying it does not move the time origin ("Use time

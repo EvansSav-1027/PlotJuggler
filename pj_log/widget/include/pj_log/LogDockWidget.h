@@ -28,24 +28,34 @@ class SessionManager;
 /// The Log panel: a LogView over the log topics (`sdk::BuiltinObjectType::kLog`) dropped on it, merged by time, as the
 /// `IDataWidget` the dock system hosts. Kind string and XML payload tag: `log`.
 ///
-/// Data: each topic is read from the session's ObjectStore and decoded once per entry (`decodeStoredObjects`). Entries
-/// landing on the session (dataPublished, ingestEnded, derivedEntriesPublished) bring an update at once, then at most
-/// one per kEntriesLandedInterval; an update appends what arrived after the topic's cursor, late entries included, and
-/// re-reads the topic only when an entry it may hold was removed or changed (`contentIdentity().removal`: a reload, a
-/// merge). Rows the store's retention evicted stay. A display-offset change re-reads every topic: a row's time is
-/// display-axis seconds (`rawToDisplaySecondsAtOrAfter`, so a seek to a row reveals it). GUI thread only.
+/// Data: the panel holds no copy of a topic. It indexes the topic's rows in the session's ObjectStore
+/// (`ObjectStore::logView`) and reads the ones it shows or filters through a LogRowSource that takes a view per read.
+/// Entries landing on the session (dataPublished, ingestEnded, derivedEntriesPublished) bring an update at once, then
+/// at most one per kEntriesLandedInterval; an update drops the rows the store evicted and indexes the new ones. A late
+/// entry (`contentIdentity().rewrite` moved) re-indexes the topic from the oldest late entry on; a removal (a reload, a
+/// merge) or a display-offset change re-indexes the whole topic: a row's time is display-axis seconds
+/// (`rawToDisplaySecondsAtOrAfter`, so a seek to a row reveals it). Only canonical kLog topics (stored as LogEntries)
+/// are accepted. GUI thread only.
 ///
 /// Persistence: one `<topic>` child per topic with the scene-dock identity attributes (`dataset_id`,
-/// `dataset_source`, `dataset_path`, `topic`), so LayoutXml's dataset relocation applies, plus the filters, the
-/// enabled levels and the future-rows choice. A topic keeps the identity it was added with, so one whose dataset left
-/// still names it. A topic that does not resolve (its dataset is not loaded) is kept, re-serialized and retried
-/// whenever the catalog or a dataset's source path changes; `finishRestore` makes the last attempt.
+/// `dataset_source`, `dataset_path`, `topic`), so LayoutXml's dataset relocation applies, and `hidden="true"` when the
+/// Topics menu hides it, plus the filters, the enabled levels and the future-rows choice. A `<hidden_topic topic>`
+/// child (layouts saved before hidden belonged to a topic) hides every topic of that name. A topic keeps the identity
+/// it was added with, so one whose dataset left still names it. A topic that does not resolve (its dataset is not
+/// loaded) is kept, re-serialized and retried whenever the catalog or a dataset's source path changes; `finishRestore`
+/// makes the last attempt.
 class LogDockWidget : public QWidget, public IDataWidget {
   Q_OBJECT
  public:
   /// Entries landing bring an update at once, then at most one more per interval: a progressive load commits many
   /// times a second.
   static constexpr int kEntriesLandedIntervalMs = 250;
+
+  /// A topic as the layout keeps it: its identity and whether the Topics menu hides it.
+  struct SavedTopic {
+    SavedSeriesPath saved;
+    bool hidden = false;
+  };
 
   /// A topic the panel waits for: its name and the dataset its identity resolves to now, when exactly one does.
   struct PendingDemand {
@@ -104,7 +114,6 @@ class LogDockWidget : public QWidget, public IDataWidget {
   struct Topic {
     ObjectTopicId id;
     SavedSeriesPath saved;  ///< its layout identity (no field), taken while its dataset is loaded
-    SequentialUID cursor;   ///< drainNewSince position: every entry up to it is in the view
     OrderedEntries::ContentIdentity identity;
   };
 
@@ -114,14 +123,20 @@ class LogDockWidget : public QWidget, public IDataWidget {
   [[nodiscard]] std::optional<DatasetId> resolveDataset(const SavedSeriesPath& saved) const;
   /// Adds `topic_id` and reads its history; false when it is not a kLog topic or already shown. Emits nothing: the
   /// caller emits topicsChanged.
-  bool addTopic(ObjectTopicId topic_id);
-  /// Brings one topic's rows up to date: appended entries, or everything when `full` or rewritten.
-  void loadTopic(Topic& topic, bool full);
+  bool addTopic(ObjectTopicId topic_id, bool hidden = false);
+  /// Labels each topic by its name, qualified by its dataset's label (`label:topic`) while another shown topic has
+  /// that name.
+  void relabel();
+  /// Brings one topic's index up to date: the rows added since, or everything when `full` or a row it indexed was
+  /// removed. False when the topic is no longer stored as a log (the caller drops it).
+  bool loadTopic(Topic& topic, bool full);
   /// Follows the store: drops topics that vanished (back to pending), loads new entries, everything on `reload_all_`.
   void refresh();
   /// Binds @p pending, adding its topic; true when it resolves, to a topic shown already too.
-  bool tryResolve(const SavedSeriesPath& pending);
+  bool tryResolve(const SavedTopic& pending);
   void retryPending();
+  /// Adds @p topic to pending_ unless its identity waits there already; true when added.
+  bool keepPending(SavedTopic topic);
   void discardIf(const std::function<bool(const SavedSeriesPath&)>& matches);
 
   SessionManager* session_ = nullptr;
@@ -130,7 +145,7 @@ class LogDockWidget : public QWidget, public IDataWidget {
   LogView* view_ = nullptr;
   std::vector<Topic> topics_;
   /// Saved but unresolved, written back verbatim.
-  std::vector<SavedSeriesPath> pending_;
+  std::vector<SavedTopic> pending_;
   bool reload_all_ = false;
   CoalescingTrigger entries_landed_;
 };
