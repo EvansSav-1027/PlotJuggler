@@ -6,12 +6,8 @@ name: AppImage builder image
 # ubuntu-22.04 runners retire (actions/runner-images#14254). The fat local
 # builder target is NOT built here — build_in_docker.sh builds it on demand.
 
+# SAV fork: manual only; tag pushes run just the Linux and Windows release workflows.
 on:
-  push:
-    branches: [main]
-    paths:
-      - packaging/appimage/Dockerfile.build
-      - .github/workflows/appimage-builder-image.yml
   workflow_dispatch:
 
 permissions:

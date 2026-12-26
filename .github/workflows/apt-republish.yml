@@ -13,6 +13,7 @@
 
 name: Republish a release .deb to apt
 
+# SAV fork: manual only; tag pushes run just the Linux and Windows release workflows.
 on:
   workflow_dispatch:
     inputs:

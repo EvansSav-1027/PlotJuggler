@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 name: Snap promotion
 
+# SAV fork: manual only; tag pushes run just the Linux and Windows release workflows.
 on:
   workflow_dispatch:
 

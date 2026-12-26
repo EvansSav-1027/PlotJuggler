@@ -2,6 +2,7 @@
 name: Snap CI
 
 # Manual only: one run builds the app from source for two architectures.
+# SAV fork: manual only; tag pushes run just the Linux and Windows release workflows.
 on:
   workflow_dispatch:
     inputs:

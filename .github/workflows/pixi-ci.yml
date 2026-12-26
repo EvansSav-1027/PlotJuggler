@@ -6,21 +6,8 @@
 # package can be built/validated — a Linux dev box cannot produce it.
 name: Pixi CI
 
+# SAV fork: manual only; tag pushes run just the Linux and Windows release workflows.
 on:
-  pull_request:
-    branches: [main, development, 'release-*']
-    types: [opened, synchronize, reopened, ready_for_review]
-    # Path-filtered to the pixi packaging inputs: the Conan workflows already
-    # compile and test every C++ change on the PR. A pixi-only breakage from a
-    # source or CMake change surfaces on the nightly run.
-    paths:
-      - pixi.toml
-      - recipes/**
-      - .github/workflows/pixi-ci.yml
-  # Nightly on the default branch rather than on every push: this leg validates
-  # the conda-forge packaging path, which plain source changes rarely break.
-  schedule:
-    - cron: "0 2 * * *"
   workflow_dispatch:
 
 concurrency:

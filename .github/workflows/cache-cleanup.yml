@@ -15,17 +15,8 @@ name: Cache cleanup
 #     then keep only the newest cache per (ref, key-family) and drop the per-SHA
 #     rolling churn, because restore-keys always restores the most recent.
 
+# SAV fork: manual only; tag pushes run just the Linux and Windows release workflows.
 on:
-  pull_request:
-    types: [closed]
-  push:
-    # Prune right after every merge: the rolling per-SHA families otherwise
-    # hold 2-3 near-identical generations (~1-2 GB) between cron ticks.
-    branches: [main]
-  schedule:
-    # Daily. The GitHub-hosted store this prunes (see the scope note above) sees
-    # only a handful of small writes per day, so a tighter tick reclaims nothing.
-    - cron: "0 3 * * *"
   workflow_dispatch:
 
 permissions:

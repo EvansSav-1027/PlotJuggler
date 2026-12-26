@@ -4,9 +4,8 @@ name: Sanitizers
 # they stay off the pull-request path: nightly on the default branch (skipped
 # when it has not moved) and on demand. See docs/SANITIZERS.md and
 # ./build.sh --sanitize.
+# SAV fork: manual only; tag pushes run just the Linux and Windows release workflows.
 on:
-  schedule:
-    - cron: "0 3 * * *"
   workflow_dispatch:
 
 concurrency:

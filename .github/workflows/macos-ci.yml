@@ -15,11 +15,8 @@ name: macOS CI
 # runs add the OpenGL QRhi pass (up to 24 min). Start it by hand
 # (`gh workflow run "macOS CI" --ref <branch>`) before merging a change to the
 # QRhi/Metal paths the gate does not list.
+# SAV fork: manual only; tag pushes run just the Linux and Windows release workflows.
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-  schedule:
-    - cron: "0 1 * * *"
   workflow_dispatch:
     inputs:
       runner:

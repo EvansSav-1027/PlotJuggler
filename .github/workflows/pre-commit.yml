@@ -2,12 +2,9 @@ name: Pre-commit
 
 # Its own workflow, not a Linux CI job: Linux CI skips docs-only pull requests,
 # which still need linting.
+# SAV fork: manual only; tag pushes run just the Linux and Windows release workflows.
 on:
-  pull_request:
-    branches: [main, development, 'release-*']
-    types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main, development, 'release-*']
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

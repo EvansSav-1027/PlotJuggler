@@ -12,10 +12,9 @@ name: Conan lock refresh
 # Requires the repo setting "Allow GitHub Actions to create and approve pull
 # requests" (Settings -> Actions -> General) for the PR step.
 
+# SAV fork: manual only; tag pushes run just the Linux and Windows release workflows.
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "0 5 1 * *"   # monthly; drift is absorbed on our schedule, not upstream's
 
 permissions:
   contents: write

@@ -1,16 +1,7 @@
 name: Windows CI
 
+# SAV fork: manual only; tag pushes run just the Linux and Windows release workflows.
 on:
-  pull_request:
-    branches: [main, development, 'release-*']
-    types: [opened, synchronize, reopened, ready_for_review]
-    # Nothing here builds or tests these.
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - 'packaging/**'
-  push:
-    branches: [main, development, 'release-*']
   workflow_dispatch:
 
 concurrency:

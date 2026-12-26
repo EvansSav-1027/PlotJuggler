@@ -31,25 +31,9 @@
 # (app.plotjuggler.io) is still deployed by hand (packaging/web/README.md).
 name: WASM CI
 
+# SAV fork: manual only; tag pushes run just the Linux and Windows release workflows.
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - '[0-9]+.[0-9]+.[0-9]+'
-  # Wasm breakage is invisible to the standard PR checks (native CI stays green
-  # when shared code calls a native-only API, and behaviour changes only the
-  # browser specs pin go unnoticed). Every PR builds the browser app and runs the
-  # @smoke specs; PRs that touch the browser build itself or a lifecycle the specs
-  # drive (WASM_PATHS, LIFECYCLE_PATHS below) and the nightly run the whole Chromium suite. Not a required check; the build is
-  # ~20 min warm. Drafts wait: marking one ready runs it.
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
-      - '.claude/**'
-  schedule:
-    - cron: "0 4 * * *"
 
 concurrency:
   group: wasm-ci-${{ github.ref }}

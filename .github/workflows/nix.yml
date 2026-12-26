@@ -3,17 +3,9 @@ name: Nix
 # The flake is community-maintained: it is checked on demand (Actions → Nix →
 # Run workflow) and on pull requests that touch it, never on every pull request.
 # Drafts wait: marking one ready runs it.
+# SAV fork: manual only; tag pushes run just the Linux and Windows release workflows.
 on:
   workflow_dispatch:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - flake.nix
-      - flake.lock
-      - packaging/nix/**
-      # dependencies.nix reads source pins and CMake adapters from the recipes.
-      - recipes/**
-      - .github/workflows/nix.yml
 
 jobs:
   build:
