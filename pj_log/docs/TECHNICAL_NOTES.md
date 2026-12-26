@@ -4,7 +4,7 @@ Measurements of the Log panel. Each entry says what was measured, under which co
 and when to measure again.
 
 The numbers come from `log_panel_benchmark` (`pj_log/benchmarks/`, built with `PJ_BUILD_DEMOS`; how to run it is in
-[../CLAUDE.md](../CLAUDE.md)). Conditions for every entry below, unless it says otherwise: Intel i7-13700H, Qt 6.12.0
+[../AGENTS.md](../AGENTS.md)). Conditions for every entry below, unless it says otherwise: Intel i7-13700H, Qt 6.12.0
 (`PJ_QT_VERSION`), Release build, `QT_QPA_PLATFORM=offscreen` (Qt's raster painting into an image, no compositor and
 no GPU, so painting costs differ from a real display), a 1280x720 panel, Qt's Fusion style without the app's
 stylesheet (the shell's `Theme` lives in `pj_app`, which the benchmark does not link), synthetic `kLog` entries
@@ -74,8 +74,8 @@ or `LogView::scrollToTracker`, on a real display, with the app stylesheet, or wi
 ## Streaming: late entries append like in-order ones
 
 Measured: a producer thread pushes entries into the `ObjectStore` for 10 s, a 50 ms GUI timer sets the retention
-budget and calls `notifyIngest(live)` as `StreamingSourceManager`'s ingest tick does (its default 5 s window and
-64 MiB), the tracker follows the newest stamp at 30 Hz with the list following it, greyed future rows, no filter. A
+budget and calls `notifyIngest(live)` as `StreamingSourceManager`'s ingest tick does (a 5 s window and 64 MiB for
+the topic), the tracker follows the newest stamp at 30 Hz with the list following it, greyed future rows, no filter. A
 refresh sample is the CPU of the GUI event in which the model took rows (the `kEntriesLandedIntervalMs` trailing edge,
 or the `notifyIngest` of a leading one); a rebuild is a refresh in which the model also removed rows (a reload, or the
 tail after a late row). "late" stamps each entry up to 50 ms before its arrival, as a merged `/rosout` stamped with the

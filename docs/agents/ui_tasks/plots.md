@@ -78,10 +78,13 @@ top to bottom:
   "Clear all curves".
 - **Marker rows** at the foot (`markerScopesFooter`): "Dataset markers" and "Global markers", each with a show/hide
   toggle for this plot.
+- **"Y Range":** "Min:" (`checkYMin`, field `scrubYMin`) and "Max:" (`checkYMax`, `scrubYMax`). A ticked edge stays
+  fixed through every zoom out and auto-fit of this plot; an unticked one follows the data. "Default limits"
+  (`buttonYRangeDefault`, on the section header) clears both. Saved in the layout.
 - **Legend:** clicking a legend entry hides or shows that curve; Ctrl + wheel over the legend changes its font size.
 - **Remove every curve:** right-click the plot → "Remove ALL curves".
-- **MCP:** `plot_tab` `"add"`/`"remove"` on the agent's tab; `set_widget_state` changes the curves, colours and style of
-  any plot.
+- **MCP:** `plot_tab` `"add"`/`"remove"` on the agent's tab; `set_widget_state` changes the curves, colours, style and
+  `<limitY min max>` of any plot.
 - **Gotchas:** curves cannot be renamed in the list. Width and style apply to the whole plot; only colour is per curve.
 
 ## Global plot options (right toolbar)
@@ -130,6 +133,19 @@ Always visible on the right edge; each applies to all plots.
   "Built-in filters"), `remove_derived_series` / `remove_script_series` to remove.
 - **Gotchas:** the output is a new series in the Custom Topics panel; the original stays in the Datasets panel. Not on
   XY plots.
+
+## Show data statistics
+
+- **UI:** right-click a plot → "Show Data Statistics..." (time-series plots with at least one curve). A window opens next to
+  the app and stays open while you zoom or pan; asking again for the same plot raises that window. It lists one row
+  per curve of that plot: "Series Name", "Samples Count", "Minimum", "Maximum", "Peak to Peak", "Average", "RMS", "Std
+  Dev", "Mean Abs Value" and "Avg Interval" (seconds). A curve that is hidden in the plot says "(hidden)"; a window with
+  no finite value shows a dash. The range box (`comboRange`) picks "Visible range" (the plot's current X axis, which
+  follows zoom and pan) or "Whole series". The table updates by itself when curves are added, removed or hidden,
+  when the time offset changes and when live data arrives. "Close" (`buttonClose`) closes the window.
+- **MCP:** no tool opens or reads this window. `read_series` returns statistics for any series, whether or not it is
+  plotted.
+- **Gotchas:** not on XY plots. The window closes with its plot.
 
 ## Copy a plot
 

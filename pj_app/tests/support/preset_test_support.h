@@ -12,12 +12,12 @@
 #include <QString>
 #include <QStringList>
 #include <QWidget>
-#include <algorithm>
 #include <optional>
 #include <vector>
 
 #include "FileLoader.h"
 #include "MainWindow.h"
+#include "PendingDisplayBinder.h"
 #include "SourceTimelineController.h"
 #include "StreamingSourceManager.h"
 #include "pj_plotting/PlotWidget.h"
@@ -42,8 +42,8 @@ class PresetTestPeer {
   [[nodiscard]] static bool loadPending(const MainWindow& window) {
     return window.layout_selection_pending_;
   }
-  [[nodiscard]] static Workspace capture(const MainWindow& window) {
-    return window.captureWorkspace();
+  [[nodiscard]] static Workspace capture(const MainWindow& window, SnapshotScope scope = SnapshotScope::kFull) {
+    return window.captureWorkspace(scope);
   }
   // As --layout opens it, or as File → Load Layout does when `interactive` (which asks
   // before reloading or starting the layout's sources).
@@ -67,6 +67,22 @@ class PresetTestPeer {
   [[nodiscard]] static QByteArray liveState(const MainWindow& window) {
     return window.xmlSaveState().toByteArray(2);
   }
+  // Where `restored` differs from the history state `target`, as the runtime audit of an undo judges it.
+  [[nodiscard]] static QStringList historyDifferences(
+      const MainWindow& window, const Workspace& target, const Workspace& restored) {
+    return window.historyRestoreDifferences(target, restored);
+  }
+  // The newest undo state: once a change is recorded, the workspace as it is now.
+  [[nodiscard]] static std::optional<Workspace> historyTip(const MainWindow& window) {
+    return window.undo_states_.empty() ? std::nullopt : std::optional<Workspace>(window.undo_states_.back());
+  }
+  // No undo step waits on the scene debounce or a plugin's history step.
+  [[nodiscard]] static bool historySettled(const MainWindow& window) {
+    return !window.scene_undo_debounce_.isActive() && !window.plugin_history_step_.isActive();
+  }
+  static void syncCustomTopicsPanel(MainWindow& window) {
+    window.syncCustomTopicsPanel();
+  }
   static void recordDiscreteState(MainWindow& window) {
     window.onUndoableChange(/*force_new_state=*/true);
   }
@@ -76,9 +92,27 @@ class PresetTestPeer {
   static void redo(MainWindow& window) {
     window.onRedo();
   }
+  // The curve drops and wires the binder holds for data that has not arrived.
+  [[nodiscard]] static int pendingBindings(const MainWindow& window) {
+    return window.pending_binder_ != nullptr ? window.pending_binder_->size() : 0;
+  }
+  // Whether derived entries a layout kept wait for their input.
+  [[nodiscard]] static bool keepsDerivedEntries(const MainWindow& window) {
+    return !window.kept_derived_.documentElement().firstChildElement().isNull();
+  }
+  [[nodiscard]] static std::size_t undoStates(const MainWindow& window) {
+    return window.undo_states_.size();
+  }
+  [[nodiscard]] static std::size_t redoStates(const MainWindow& window) {
+    return window.redo_states_.size();
+  }
+  // How many undo states the history keeps: a step past it drops the oldest.
+  [[nodiscard]] static constexpr std::size_t undoCapacity() {
+    return MainWindow::kMaxUndoStates;
+  }
   // The stream the playback transport follows (0 = none).
   [[nodiscard]] static DatasetId followedStream(const MainWindow& window) {
-    return window.active_streaming_dataset_id_;
+    return window.session_->activeStreamingDataset();
   }
   [[nodiscard]] static std::vector<DatasetId> timelineOrder(const MainWindow& window) {
     return window.source_timeline_controller_->currentTrackOrder();

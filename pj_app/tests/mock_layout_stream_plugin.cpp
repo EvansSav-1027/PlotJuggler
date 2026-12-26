@@ -11,6 +11,9 @@
 //   "end_file":"<path>"   end the stream, as its source closing would, once that file exists
 //   "late_file":"<path>"  once that file exists, one poll also writes a sample stamped
 //                         kStampBase, before every other sample (a late arrival)
+//   "quiet_topic":"<name>"  the first poll also writes one sample to that topic, which then stays quiet
+//   "error_file":"<path>" once that file exists, a poll writes its sample, then fails (the source lost)
+//   "sample_on_stop":true stop() writes one more sample, stamped after the last poll's
 //   "reject":true     loadConfig() refuses the configuration
 //   "fail_start":true start() fails
 //   "probe_services":true  start() and the destructor append "services <where>:ok|missing" (a services() lookup);
@@ -18,6 +21,9 @@
 //   "remember":"<text>"  loadConfig() appends "settings <stored value>" to the probe (the value of its
 //                     pj.settings.v1 key "remembered", "(absent)" without it, "settings (unbound)" without a
 //                     store), then stores <text> there unless it is empty
+//   "budget_file":"<path>"  publish to "topic" only while the samples published there are fewer than the integer that
+//                     file holds (none without the file), each sample's value its number (1, 2, ...) instead of
+//                     "value": the test releases rows. quiet_topic, late_file and sample_on_stop samples do not count
 //   "remember_on_poll":"<text>"  the first poll stores <text> under "remembered" from the poll thread and appends
 //                     "poll settings stored", "poll settings failed" or "poll settings unbound"
 // Each loadConfig/start/stop appends one line ("load <config>", "start",
@@ -167,8 +173,11 @@ class MockLayoutStream : public PJ::StreamSourceBase {
     topic_name_ = stringValue(config_, "topic", "layout/stream");
     value_ = numberValue(config_, "value", 1.0);
     gate_file_ = stringValue(config_, "gate_file", "");
+    budget_file_ = stringValue(config_, "budget_file", "");
     end_file_ = stringValue(config_, "end_file", "");
     late_file_ = stringValue(config_, "late_file", "");
+    quiet_topic_name_ = stringValue(config_, "quiet_topic", "");
+    error_file_ = stringValue(config_, "error_file", "");
     remember_on_poll_ = stringValue(config_, "remember_on_poll", "");
     return PJ::okStatus();
   }
@@ -191,6 +200,13 @@ class MockLayoutStream : public PJ::StreamSourceBase {
     if (!gate_file_.empty() && !std::ifstream(gate_file_).good()) {
       return PJ::okStatus();
     }
+    if (!budget_file_.empty()) {
+      int budget = 0;
+      std::ifstream(budget_file_) >> budget;
+      if (polls_ >= budget) {
+        return PJ::okStatus();
+      }
+    }
     ++polls_;
     if (!topic_.has_value()) {
       auto topic = writeHost().ensureTopic(topic_name_);
@@ -200,16 +216,31 @@ class MockLayoutStream : public PJ::StreamSourceBase {
       topic_ = *topic;
     }
     const PJ::Timestamp stamp{kStampBase + static_cast<int64_t>(polls_) * 1'000'000LL};
-    auto status = writeHost().appendRecord(*topic_, stamp, {{.name = "value", .value = value_}});
+    const double value = budget_file_.empty() ? value_ : static_cast<double>(polls_);
+    auto status = writeHost().appendRecord(*topic_, stamp, {{.name = "value", .value = value}});
+    if (status && polls_ == 1 && !quiet_topic_name_.empty()) {
+      auto quiet = writeHost().ensureTopic(quiet_topic_name_);
+      if (!quiet) {
+        return PJ::unexpected(quiet.error());
+      }
+      status = writeHost().appendRecord(*quiet, stamp, {{.name = "value", .value = value_}});
+    }
     if (status && !late_sent_ && !late_file_.empty() && std::ifstream(late_file_).good()) {
       late_sent_ = true;
       status = writeHost().appendRecord(*topic_, PJ::Timestamp{kStampBase}, {{.name = "value", .value = value_}});
+    }
+    if (status && !error_file_.empty() && std::ifstream(error_file_).good()) {
+      return PJ::unexpected("mock_layout_stream: configured poll failure");
     }
     return status ? PJ::okStatus() : PJ::unexpected(status.error());
   }
 
   void onStop() override {
     recordProbe("stop");
+    if (topic_.has_value() && config_.find("\"sample_on_stop\":true") != std::string::npos) {
+      const PJ::Timestamp stamp{kStampBase + static_cast<int64_t>(polls_ + 1) * 1'000'000LL};
+      (void)writeHost().appendRecord(*topic_, stamp, {{.name = "value", .value = value_}});
+    }
   }
 
  private:
@@ -244,11 +275,14 @@ class MockLayoutStream : public PJ::StreamSourceBase {
   std::string topic_name_;
   double value_ = 1.0;
   std::string gate_file_;
+  std::string budget_file_;
   std::string end_file_;
   std::string late_file_;
+  std::string error_file_;
   std::string remember_on_poll_;
   bool late_sent_ = false;
   int polls_ = 0;
+  std::string quiet_topic_name_;
   std::optional<PJ::sdk::TopicHandle> topic_;
 };
 

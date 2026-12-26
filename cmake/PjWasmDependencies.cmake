@@ -52,7 +52,7 @@ FetchContent_Declare(fmt
 set(FASTFLOAT_TEST OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(FastFloat
     GIT_REPOSITORY https://github.com/fastfloat/fast_float.git
-    GIT_TAG v8.1.0
+    GIT_TAG v8.2.10
     GIT_SHALLOW TRUE
     OVERRIDE_FIND_PACKAGE
     SYSTEM)
@@ -68,7 +68,7 @@ set(GLM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GLM_BUILD_INSTALL OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(glm
     GIT_REPOSITORY https://github.com/g-truc/glm.git
-    GIT_TAG 1.0.1
+    GIT_TAG 1.0.3
     GIT_SHALLOW TRUE
     OVERRIDE_FIND_PACKAGE
     SYSTEM)
@@ -108,8 +108,8 @@ endif()
 # Pin the reviewed upstream commit by immutable archive and hash so PJ4 consumes the official
 # sources without a local patch layer.
 FetchContent_Declare(pj_official_plugins
-    URL https://codeload.github.com/PlotJuggler/pj-official-plugins/tar.gz/9361d66302c6adab5b033d3b1e13d11b75d1eb3e
-    URL_HASH SHA256=0baa30de5d555fd865214f288be1749bda049c603bcf9ebd37b847f9b155165f
+    URL https://codeload.github.com/PlotJuggler/pj-official-plugins/tar.gz/bed43236d647ac7c26a1b44851fae5c92f859b91
+    URL_HASH SHA256=b01ab1be3083765d7fc2b37364360f2478bbaf76aa2172438f7fb696a574aca0
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     SOURCE_SUBDIR _pj_source_only_no_cmakelists)
 FetchContent_MakeAvailable(pj_official_plugins)
@@ -262,7 +262,7 @@ set(LZ4_BUILD_CLI OFF CACHE BOOL "" FORCE)
 set(LZ4_BUILD_LEGACY_LZ4C OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(lz4
     GIT_REPOSITORY https://github.com/lz4/lz4.git
-    GIT_TAG v1.9.4
+    GIT_TAG v1.10.0
     GIT_SHALLOW TRUE
     SOURCE_SUBDIR build/cmake
     OVERRIDE_FIND_PACKAGE
@@ -276,7 +276,7 @@ set(ZSTD_LEGACY_SUPPORT OFF CACHE BOOL "" FORCE)
 set(ZSTD_DISABLE_ASM ON CACHE BOOL "" FORCE)
 FetchContent_Declare(zstd
     GIT_REPOSITORY https://github.com/facebook/zstd.git
-    GIT_TAG v1.5.5
+    GIT_TAG v1.5.7
     GIT_SHALLOW TRUE
     SOURCE_SUBDIR build/cmake
     OVERRIDE_FIND_PACKAGE

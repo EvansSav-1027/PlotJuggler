@@ -248,6 +248,8 @@ class SavbSourceTest : public ::testing::Test {
         .append_record = appendRecord,
         .append_bound_record = appendBound,
         .append_arrow_stream = appendArrow,
+        .set_field_metadata = nullptr,  // the plugin publishes no metadata
+        .set_topic_metadata = nullptr,
     };
     static const PJ_data_source_runtime_host_vtable_t runtime_vtable = {
         .protocol_version = 1,

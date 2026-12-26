@@ -15,6 +15,7 @@
 #include <QPointer>
 #include <QSettings>
 #include <QSignalBlocker>
+#include <QSplitter>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
@@ -35,8 +36,10 @@
 #include <utility>
 #include <vector>
 
+#include "LayoutRestoreSession.h"
 #include "LayoutXml.h"
 #include "MainWindow.h"
+#include "PendingDisplayBinder.h"
 #include "SourceTimelineController.h"
 #include "dataset_test_helpers.h"
 #include "pj_base/builtin/point_cloud.hpp"
@@ -48,7 +51,6 @@
 #include "pj_base/sdk/service_traits.hpp"
 #include "pj_datastore/object_store.hpp"
 #include "pj_datastore/writer.hpp"
-#include "pj_marketplace/qt_diagnostic_bridge.hpp"
 #include "pj_plotting/CurveEditor.h"
 #include "pj_plotting/DockToolbar.h"
 #include "pj_plotting/DockWidget.h"
@@ -62,6 +64,7 @@
 #include "pj_runtime/DataProcessorService.h"
 #include "pj_runtime/MarkerTopics.h"
 #include "pj_runtime/PlaybackEngine.h"
+#include "pj_runtime/QtDiagnosticBridge.h"
 #include "pj_runtime/SessionManager.h"
 #include "pj_runtime/Time.h"
 #include "pj_runtime/UsageCounters.h"
@@ -70,6 +73,7 @@
 #include "pj_widgets/VisualizationPlaceholderWidget.h"
 #include "support/gui_test_env.h"
 #include "support/modal_answerer.h"
+#include "ui/PlotConfigPanel.h"
 #ifdef PJ_WITH_SCENE3D
 #include "pj_scene3d_widgets/Scene3DDockWidget.h"
 #endif
@@ -101,7 +105,11 @@ class MainWindowHistoryTestPeer {
   }
 
   static void setProgressiveRestoreInFlight(MainWindow& window, bool active) {
-    window.progressive_layout_in_flight_ = active;
+    window.progressive_restore_ = nullptr;
+    if (active) {
+      window.progressive_restore_ = std::make_shared<MainWindow::LayoutRestoreSession>(0, nullptr);
+      static_cast<void>(window.progressive_restore_->waitForData());
+    }
     window.updateUndoRedoActions();
   }
 
@@ -111,15 +119,24 @@ class MainWindowHistoryTestPeer {
         std::move(doc),
         MainWindow::LayoutOrigin{
             .name = u"/tmp/progressive-test.pj4.xml"_s, .file_path = u"/tmp/progressive-test.pj4.xml"_s, .url = {}},
-        MainWindow::MissingCurvePolicy::kPrompt, window.nextLayoutLoad());
+        MainWindow::MissingCurvePolicy::kPrompt, window.startLayoutLoad());
   }
 
   static void drainProgressiveRestore(MainWindow& window) {
     window.onProgressiveLayoutDrained();
   }
 
+  // The drain gate the restore waiters' signals run: with no waiter pending it drains, then retires the batch.
+  static void settleGate(MainWindow& window) {
+    window.maybeSettleProgressiveRestore();
+  }
+
+  [[nodiscard]] static bool binderEmpty(const MainWindow& window) {
+    return window.pending_binder_ == nullptr || window.pending_binder_->empty();
+  }
+
   [[nodiscard]] static bool progressiveRestoreInFlight(const MainWindow& window) {
-    return window.progressive_layout_in_flight_;
+    return window.progressive_restore_ != nullptr;
   }
 
   static void replaceUndoTarget(MainWindow& window, QByteArray state) {
@@ -210,6 +227,12 @@ class MainWindowHistoryTestPeer {
 }  // namespace PJ
 
 namespace {
+
+// The plot page's editor: the State Transitions page has a CurveEditor of its own.
+PJ::CurveEditor* plotPageEditor(PJ::MainWindow& window) {
+  auto* page = window.findChild<PJ::PlotConfigPanel*>();
+  return page != nullptr ? page->findChild<PJ::CurveEditor*>() : nullptr;
+}
 
 PJ::PlotWidget* ensureCurrentPlot(PJ::MainWindow& window) {
   auto* tabbed = window.findChild<PJ::TabbedPlotWidget*>(u"tabbedPlotWidget"_s);
@@ -592,6 +615,83 @@ TEST_F(MainWindowHistoryFixture, AdditiveAndTopologyPreservingLoadsKeepWorkspace
   EXPECT_EQ(app_session.sessionManager().sourceDisplayOffset(additive).value.count(), 123'456);
 }
 
+namespace {
+// The width the Source Timeline's name column has on screen.
+int shownNameColumnWidth(const PJ::Timeline& timeline) {
+  const auto* splitter = timeline.findChild<QSplitter*>(u"timelineNameSplitter"_s);
+  return splitter != nullptr && !splitter->sizes().isEmpty() ? splitter->sizes().front() : -1;
+}
+
+PJ::DatasetId loadNameColumnDataset(PJ::MainWindow& window) {
+  PJ::AppSession& app_session = PJ::MainWindowHistoryTestPeer::appSession(window);
+  const PJ::DatasetId dataset =
+      addScalarDataset(app_session, "name-column.mcap", "/name_column", 300'000'000'000LL, 301'000'000'000LL);
+  PJ::MainWindowHistoryTestPeer::completeFileLoad(window, u"/tmp/name-column.mcap"_s);
+  return dataset;
+}
+
+void editTimelineThenUndo(PJ::MainWindow& window, PJ::DatasetId dataset) {
+  PJ::AppSession& app_session = PJ::MainWindowHistoryTestPeer::appSession(window);
+  app_session.sessionManager().setDisplayOffset(dataset, PJ::DisplayOffset{PJ::Duration{250'000'000}});
+  PJ::MainWindowHistoryTestPeer::recordDiscreteState(window);
+  PJ::MainWindowHistoryTestPeer::undo(window);
+  QApplication::processEvents();
+  EXPECT_EQ(app_session.sessionManager().sourceDisplayOffset(dataset).value.count(), 0);
+}
+}  // namespace
+
+// A state captured while the bottom panel was closed holds the width the name column opens at, not the hidden
+// splitter's stale size: undoing after the panel opened leaves the column as it is, and the undo audit (a pj.audit
+// line, which fails this test) agrees.
+TEST_F(MainWindowHistoryFixture, UndoKeepsTheNameColumnCapturedWhileThePanelWasClosed) {
+  PJ::MainWindow& window = mainWindow();
+  window.show();
+  ASSERT_TRUE(QTest::qWaitForWindowExposed(&window));
+  PJ::Timeline& timeline = PJ::MainWindowHistoryTestPeer::sourceTimeline(window);
+  const PJ::DatasetId dataset = loadNameColumnDataset(window);
+  ASSERT_NE(dataset, 0U);
+  auto* tabs = window.findChild<PJ::TabbedPlotWidget*>();
+  ASSERT_NE(tabs, nullptr);
+  ASSERT_FALSE(timeline.isVisible());  // the bottom panel starts closed
+  PJ::MainWindowHistoryTestPeer::resetHistory(window);
+
+  tabs->bottomPanelButton()->click();
+  QApplication::processEvents();
+  ASSERT_TRUE(timeline.isVisible());
+  const int shown = shownNameColumnWidth(timeline);
+  EXPECT_EQ(timeline.nameColumnWidth(), shown);
+  editTimelineThenUndo(window, dataset);
+
+  EXPECT_EQ(shownNameColumnWidth(timeline), shown);
+  EXPECT_EQ(timeline.nameColumnWidth(), shown);
+}
+
+// The name column never shows under its playback-aligned floor (alignNameColumnToPlayback), which rises with the
+// playback bar's metrics: an undo to a state captured under a lower floor shows the column at the floor, and the
+// undo audit accepts it.
+TEST_F(MainWindowHistoryFixture, UndoAcceptsANameColumnHeldAtAFloorThatRoseSinceTheCapture) {
+  PJ::MainWindow& window = mainWindow();
+  window.show();
+  ASSERT_TRUE(QTest::qWaitForWindowExposed(&window));
+  PJ::Timeline& timeline = PJ::MainWindowHistoryTestPeer::sourceTimeline(window);
+  const PJ::DatasetId dataset = loadNameColumnDataset(window);
+  ASSERT_NE(dataset, 0U);
+  auto* tabs = window.findChild<PJ::TabbedPlotWidget*>();
+  ASSERT_NE(tabs, nullptr);
+  tabs->bottomPanelButton()->click();
+  QApplication::processEvents();
+  ASSERT_TRUE(timeline.isVisible());
+  PJ::MainWindowHistoryTestPeer::resetHistory(window);
+  const int captured = shownNameColumnWidth(timeline);
+
+  timeline.setNameColumnWidth(captured + 30);  // the floor alignNameColumnToPlayback pins
+  QApplication::processEvents();
+  editTimelineThenUndo(window, dataset);
+
+  EXPECT_EQ(shownNameColumnWidth(timeline), captured + 30);
+  EXPECT_EQ(timeline.nameColumnWidth(), captured + 30);
+}
+
 TEST_F(MainWindowHistoryFixture, RemintedDatasetCompletionRebaselinesStaleHistory) {
   PJ::MainWindow& window = mainWindow();
   PJ::AppSession& app_session = PJ::MainWindowHistoryTestPeer::appSession(window);
@@ -766,6 +866,145 @@ TEST_F(MainWindowHistoryFixture, FailedProcessorRebuildLeavesUndoTransactionUnch
   EXPECT_EQ(PJ::MainWindowHistoryTestPeer::redoSize(window), 0U);
 }
 
+// A progressive restore begun while another is in flight ends the first: it settles false, once, and the second
+// settles on its own drain.
+TEST_F(MainWindowHistoryFixture, AProgressiveRestoreReplacingAnotherSettlesItFalse) {
+  PJ::MainWindow& window = mainWindow();
+  std::vector<std::pair<bool, quint64>> settles;
+  QObject scope;
+  QObject::connect(&window, &PJ::MainWindow::layoutRestoreSettled, &scope, [&settles](bool success, quint64 load) {
+    settles.emplace_back(success, load);
+  });
+  QDomDocument doc;
+  ASSERT_TRUE(static_cast<bool>(doc.setContent(PJ::MainWindowHistoryTestPeer::liveState(window))));
+
+  const quint64 first = window.nextLayoutLoad();
+  PJ::MainWindowHistoryTestPeer::beginProgressiveRestore(window, doc.cloneNode(true).toDocument());
+  ASSERT_TRUE(PJ::MainWindowHistoryTestPeer::progressiveRestoreInFlight(window));
+  ASSERT_TRUE(settles.empty());
+  const quint64 second = window.nextLayoutLoad();
+  PJ::MainWindowHistoryTestPeer::beginProgressiveRestore(window, doc.cloneNode(true).toDocument());
+  ASSERT_EQ(settles.size(), 1U) << "the replaced restore never settled";
+  EXPECT_EQ(settles.front(), std::make_pair(false, first));
+
+  PJ::MainWindowHistoryTestPeer::drainProgressiveRestore(window);
+  ASSERT_EQ(settles.size(), 2U);
+  EXPECT_EQ(settles.back(), std::make_pair(true, second));
+}
+
+// A load that begins its own progressive restore under the missing-curve question of a draining one (a nested event
+// loop) supersedes it: whichever way the question is answered, the old drain leaves the new restore alone (its
+// pending curves, its rollback, its batch), and each load settles exactly once.
+namespace {
+void supersedeUnderTheMissingDataQuestion(PJ::MainWindow& window, const QString& old_answer) {
+  PJ::DataProcessorService& processors =
+      PJ::MainWindowHistoryTestPeer::appSession(window).sessionManager().dataProcessorService();
+  processors.clearAllFilters();
+  PJ::PlotWidget* plot = ensureCurrentPlot(window);
+  ASSERT_NE(plot, nullptr);
+  plot->setStateId(u"supersede-under-question"_s);
+  const QByteArray live = PJ::MainWindowHistoryTestPeer::liveState(window);
+
+  // The old load's skipped derived object asks the question at its drain; the new load's curve waits for its topic.
+  QDomDocument old_doc;
+  ASSERT_TRUE(static_cast<bool>(old_doc.setContent(live)));
+  addSavedAbsoluteProcessor(
+      old_doc, std::numeric_limits<PJ::DatasetId>::max(), u"never-arrives"_s, u"/never_arrives"_s);
+  QDomDocument new_doc;
+  ASSERT_TRUE(static_cast<bool>(new_doc.setContent(live)));
+  QDomElement new_plot = new_doc.elementsByTagName(u"plot"_s).at(0).toElement();
+  ASSERT_FALSE(new_plot.isNull());
+  QDomElement waiting = new_doc.createElement(u"curve"_s);
+  waiting.setAttribute(u"topic"_s, u"/new_load_topic"_s);
+  waiting.setAttribute(u"field"_s, u"value"_s);
+  waiting.setAttribute(u"color"_s, u"#1f77b4"_s);
+  new_plot.appendChild(waiting);
+
+  std::vector<std::pair<bool, quint64>> settles;
+  QObject scope;
+  QObject::connect(&window, &PJ::MainWindow::layoutRestoreSettled, &scope, [&settles](bool success, quint64 load) {
+    settles.emplace_back(success, load);
+  });
+  const quint64 old_load = window.nextLayoutLoad();
+  PJ::MainWindowHistoryTestPeer::beginProgressiveRestore(window, old_doc);
+  ASSERT_TRUE(PJ::MainWindowHistoryTestPeer::progressiveRestoreInFlight(window));
+
+  const QStringList go_on{u"Continue without them"_s, u"Remove from plots"_s};
+  quint64 new_load = 0;
+  bool new_binder_filled = false;
+  pj_app_test::ModalAnswerer answer(10);
+  answer
+      .next(
+          pj_app_test::messageBoxWithButton(go_on),
+          [&](QWidget* box) {
+            new_load = window.nextLayoutLoad();
+            PJ::MainWindowHistoryTestPeer::beginProgressiveRestore(window, new_doc);
+            new_binder_filled = !PJ::MainWindowHistoryTestPeer::binderEmpty(window);
+            pj_app_test::clickMessageBoxButton(box, {old_answer});
+          })
+      .next(pj_app_test::messageBoxWithButton(go_on), [&](QWidget* box) {
+        pj_app_test::clickMessageBoxButton(box, go_on);
+      });
+
+  PJ::MainWindowHistoryTestPeer::settleGate(window);
+  ASSERT_NE(new_load, 0U) << "the old load's drain never asked";
+  ASSERT_TRUE(new_binder_filled) << "the new load's curve is not waiting for its topic";
+  ASSERT_EQ(settles.size(), 1U);
+  EXPECT_EQ(settles.front(), std::make_pair(false, old_load)) << "the superseded load settles false";
+  EXPECT_TRUE(PJ::MainWindowHistoryTestPeer::progressiveRestoreInFlight(window))
+      << "the old drain ended the new restore";
+  EXPECT_FALSE(PJ::MainWindowHistoryTestPeer::binderEmpty(window)) << "the old drain dropped the new load's curve";
+
+  PJ::MainWindowHistoryTestPeer::settleGate(window);
+  QCoreApplication::processEvents();
+  EXPECT_FALSE(PJ::MainWindowHistoryTestPeer::progressiveRestoreInFlight(window));
+  ASSERT_EQ(settles.size(), 2U) << "the new load never settled";
+  EXPECT_EQ(settles.back(), std::make_pair(true, new_load));
+}
+}  // namespace
+
+TEST_F(MainWindowHistoryFixture, ALoadSupersedingUnderTheQuestionSurvivesItsRemove) {
+  supersedeUnderTheMissingDataQuestion(mainWindow(), u"Continue without them"_s);
+}
+
+TEST_F(MainWindowHistoryFixture, ALoadSupersedingUnderTheQuestionSurvivesItsCancel) {
+  supersedeUnderTheMissingDataQuestion(mainWindow(), u"Cancel"_s);
+}
+
+TEST_F(MainWindowHistoryFixture, CancelAtTheDrainQuestionSettlesTheLoadFalseOnce) {
+  PJ::MainWindow& window = mainWindow();
+  PJ::MainWindowHistoryTestPeer::appSession(window).sessionManager().dataProcessorService().clearAllFilters();
+  PJ::PlotWidget* plot = ensureCurrentPlot(window);
+  ASSERT_NE(plot, nullptr);
+  plot->setStateId(u"cancel-at-drain"_s);
+  QDomDocument doc;
+  ASSERT_TRUE(static_cast<bool>(doc.setContent(PJ::MainWindowHistoryTestPeer::liveState(window))));
+  addSavedAbsoluteProcessor(doc, std::numeric_limits<PJ::DatasetId>::max(), u"never-arrives"_s, u"/never_arrives"_s);
+
+  std::vector<std::pair<bool, quint64>> settles;
+  QObject scope;
+  QObject::connect(&window, &PJ::MainWindow::layoutRestoreSettled, &scope, [&settles](bool success, quint64 load) {
+    settles.emplace_back(success, load);
+  });
+  const quint64 load = window.nextLayoutLoad();
+  PJ::MainWindowHistoryTestPeer::beginProgressiveRestore(window, doc);
+  ASSERT_TRUE(PJ::MainWindowHistoryTestPeer::progressiveRestoreInFlight(window));
+
+  bool asked = false;
+  pj_app_test::ModalAnswerer answer(10);
+  answer.next(pj_app_test::messageBoxWithButton({u"Cancel"_s}), [&](QWidget* box) {
+    asked = true;
+    pj_app_test::clickMessageBoxButton(box, {u"Cancel"_s});
+  });
+  PJ::MainWindowHistoryTestPeer::settleGate(window);
+  QCoreApplication::processEvents();
+
+  ASSERT_TRUE(asked) << "the drain never asked";
+  EXPECT_FALSE(PJ::MainWindowHistoryTestPeer::progressiveRestoreInFlight(window));
+  ASSERT_EQ(settles.size(), 1U) << "a cancelled load must settle";
+  EXPECT_EQ(settles.front(), std::make_pair(false, load));
+}
+
 TEST_F(MainWindowHistoryFixture, ProgressiveProcessorWaitsUntilDrainForLateInput) {
   PJ::MainWindow& window = mainWindow();
   PJ::AppSession& app_session = PJ::MainWindowHistoryTestPeer::appSession(window);
@@ -907,30 +1146,22 @@ TEST_F(MainWindowHistoryFixture, InvalidSceneElementFailsExactUndoTransactionall
 // The usage report counts a panel once per session: undo and redo rebuild it, and every rebuild is the same use.
 TEST_F(MainWindowHistoryFixture, UndoAndRedoCountAScenePanelOncePerSession) {
   PJ::MainWindow& window = mainWindow();
-  PJ::PlotWidget* plot = ensureCurrentPlot(window);
-  ASSERT_NE(plot, nullptr);
-  plot->setStateId(u"usage-before"_s);
+  ASSERT_NE(ensureCurrentPlot(window), nullptr);
   PJ::MainWindowHistoryTestPeer::resetHistory(window);
-  plot->setStateId(u"usage-after"_s);
+  PJ::PlotDocker* docker = window.findChild<PJ::TabbedPlotWidget*>(u"tabbedPlotWidget"_s)->currentTab();
+  ASSERT_NE(docker, nullptr);
+  emit docker->objectFamilyRequested(docker->plotAt(0), PJ::VisualizationKind::kScene3D);  // the placeholder's icon
   PJ::MainWindowHistoryTestPeer::recordDiscreteState(window);
-  const QByteArray live_before_undo = PJ::MainWindowHistoryTestPeer::liveState(window);
-
-  QDomDocument target;
-  ASSERT_TRUE(static_cast<bool>(target.setContent(live_before_undo)));
-  QDomElement area = target.elementsByTagName(u"DockArea"_s).at(0).toElement();
-  ASSERT_FALSE(area.isNull());
-  area.removeChild(area.firstChildElement());
-  area.appendChild(target.createElement(u"scene3d"_s));
-  PJ::MainWindowHistoryTestPeer::replaceUndoTarget(window, target.toByteArray(2));
+  ASSERT_TRUE(PJ::MainWindowHistoryTestPeer::liveState(window).contains("<scene3d"));
 
   PJ::UsageCounters& counters = PJ::usageCounters();
   counters.configure({}, u"test"_s);
   counters.setEnabled(true);
   for (int cycle = 0; cycle < 3; ++cycle) {
     PJ::MainWindowHistoryTestPeer::undo(window);
-    ASSERT_TRUE(PJ::MainWindowHistoryTestPeer::liveState(window).contains("<scene3d")) << "cycle " << cycle;
-    PJ::MainWindowHistoryTestPeer::redo(window);
     ASSERT_FALSE(PJ::MainWindowHistoryTestPeer::liveState(window).contains("<scene3d")) << "cycle " << cycle;
+    PJ::MainWindowHistoryTestPeer::redo(window);
+    ASSERT_TRUE(PJ::MainWindowHistoryTestPeer::liveState(window).contains("<scene3d")) << "cycle " << cycle;
   }
   EXPECT_EQ(counters.today().features.at("panel.scene3d"), 1);
   counters.setEnabled(false);
@@ -1086,7 +1317,7 @@ TEST_F(MainWindowHistoryFixture, UndoOnAReusedPlotRestoresCurveOrderAndTheEditor
   for (const QString& key : keys) {
     ASSERT_NE(plot->addCurve(key), nullptr);
   }
-  auto* editor = window.findChild<PJ::CurveEditor*>();
+  auto* editor = plotPageEditor(window);
   ASSERT_NE(editor, nullptr);
   editor->setPlot(plot);
   PJ::MainWindowHistoryTestPeer::resetHistory(window);
@@ -1133,7 +1364,7 @@ TEST_F(MainWindowHistoryFixture, DuplicateTabBindsTheEditorToTheCopyRows) {
   plot->curveFromTitle(keys[1])->curve->setVisible(false);
   auto* tabbed = window.findChild<PJ::TabbedPlotWidget*>(u"tabbedPlotWidget"_s);
   ASSERT_NE(tabbed, nullptr);
-  auto* editor = window.findChild<PJ::CurveEditor*>();
+  auto* editor = plotPageEditor(window);
   ASSERT_NE(editor, nullptr);
 
   PJ::PlotDocker* copy = tabbed->duplicateTab(tabbed->currentTab());
@@ -1161,7 +1392,7 @@ TEST_F(MainWindowHistoryFixture, UndoKeepsTheFocusedPlotBoundToTheCurveEditor) {
   ASSERT_NE(docker, nullptr);
   docker->focusDock(docker->plotAt(0));
   QCoreApplication::processEvents();
-  auto* editor = window.findChild<PJ::CurveEditor*>();
+  auto* editor = plotPageEditor(window);
   ASSERT_NE(editor, nullptr);
   ASSERT_EQ(editor->plot(), plot);
 

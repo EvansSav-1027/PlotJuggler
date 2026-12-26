@@ -17,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -41,6 +42,12 @@ namespace PJ {
 
 namespace {
 std::vector<std::string> inputFieldPaths(const DataEngine& engine, const TopicStorage& storage);
+
+/// A step's budget only bounds its wall time, so this one runs a node to completion.
+constexpr std::chrono::hours kUnboundedStep{24};
+
+/// Rows a slice feeds at most, 0 for none: `setSliceRowBudgetForTest`. GUI thread.
+uint64_t slice_row_budget_for_test = 0;
 std::string normalizedFieldPath(std::string path);
 
 /// "<topic>/<field>", or "<topic>" when the field path is empty.
@@ -151,10 +158,9 @@ Expected<DataProcessorService::FilterHandle> DataProcessorService::applyFilter(
     }
   }
 
-  // Eager run over the already-committed input (file path: a single full pass). The pass runs every dirty node, so a
-  // failure may be another node's: only the new node's own error refuses it.
-  derived_->onSourceCommitted(std::vector<TopicId>{input_topic_id});
-  if (Status scheduled = derived_->scheduleAll(); !scheduled.has_value()) {
+  // Eager run over the already-committed input (file path: a single full pass), the new node and its upstream only: a
+  // load's backlog elsewhere stays with the slicer. Only the new node's own error refuses it.
+  if (Status scheduled = scheduleActive({*node}); !scheduled.has_value()) {
     reportTransformFailures();
   }
   if (std::string error = nodeFailure(*derived_, *node, derived_->nodeError(*node), {input_name}); !error.empty()) {
@@ -348,14 +354,73 @@ std::vector<TopicId> DataProcessorService::advanceOnCommit(const std::vector<Top
     return {};
   }
   // Mark dependent nodes dirty for the just-committed inputs, then run them.
-  // scheduleAll only re-runs dirty nodes (incremental watermark), so a stateful
+  // The passes only re-run dirty nodes (incremental watermark), so a stateful
   // node folds just the new tail and its accumulator persists across commits.
   reportTransformFailures();
   derived_->onSourceCommitted(changed_inputs);
   // Best-effort: a processor/script failure must not abort ingest. A failing
   // transform is reported below; we still notify whatever advanced.
-  (void)derived_->scheduleAll();
+  return runDirtyNodes(datasetsOf(changed_inputs));
+}
+
+std::vector<TopicId> DataProcessorService::advanceSliced(const std::vector<TopicId>& changed_inputs) {
+  if (changed_inputs.empty() || (recipes_.empty() && transform_recipes_.empty())) {
+    return {};
+  }
+  if (QCoreApplication::instance() == nullptr) {
+    return advanceOnCommit(changed_inputs);  // no timer to step the rest: current after this, as a stream tick
+  }
   reportTransformFailures();
+  derived_->onSourceCommitted(changed_inputs);
+  const std::unordered_set<TopicId> changed(changed_inputs.begin(), changed_inputs.end());
+  for (const auto& [node, info] : nodeInfos()) {
+    if (std::any_of(
+            info.inputs.begin(), info.inputs.end(), [&changed](TopicId in) { return changed.count(in) != 0; })) {
+      backlog_.insert(node);
+    }
+  }
+  const SliceResult slice = stepPending(kMaterializationSliceBudget, /*unbounded=*/false);
+  reportTransformFailures();
+  announceChangedOutputs(slice.ended_outputs);
+  if (materializationPending()) {
+    armMaterializationTimer();
+  }
+  notifySettledIfChanged();
+  std::vector<TopicId> stepped = slice.stepped_outputs;
+  std::sort(stepped.begin(), stepped.end());
+  stepped.erase(std::unique(stepped.begin(), stepped.end()), stepped.end());
+  return stepped;
+}
+
+std::vector<TopicId> DataProcessorService::setDatasetLive(DatasetId dataset_id, bool live) {
+  if (!derived_->setDatasetLive(dataset_id, live)) {
+    return {};
+  }
+  return runDirtyNodes({dataset_id});
+}
+
+std::vector<TopicId> DataProcessorService::runDirtyNodes(const std::unordered_set<DatasetId>& datasets) {
+  const std::unordered_set<NodeId> active = nodesTouching(datasets);
+  if (!active.empty()) {
+    // A backlog node a stream feeds, or one upstream of it in another dataset, completes its replay first: the pass
+    // skips a deferred node, the stream trims after this call (rows it never consumed would be evicted), and a hold
+    // join over a lagging producer writes stale held values.
+    const std::unordered_map<NodeId, NodeInfo> infos = nodeInfos();
+    std::unordered_set<NodeId> drained = active;
+    for (const NodeId node : active) {
+      if (const auto info = infos.find(node); info != infos.end()) {
+        drained.merge(producersOf(info->second.inputs, infos));
+      }
+    }
+    for (const NodeId node : derived_->topologicalOrder()) {
+      if (drained.count(node) != 0 && backlog_.count(node) != 0 && derived_->hasPendingWork(node)) {
+        (void)derived_->materializeStep(node, kUnboundedStep);
+      }
+    }
+    (void)scheduleActive(active);
+  }
+  reportTransformFailures();
+  notifySettledIfChanged();
 
   // Re-notify every filter AND transform output (covers chained nodes too); plots re-read.
   std::vector<TopicId> outputs;
@@ -371,6 +436,103 @@ std::vector<TopicId> DataProcessorService::advanceOnCommit(const std::vector<Top
     }
   }
   return outputs;
+}
+
+Status DataProcessorService::scheduleActive(const std::unordered_set<NodeId>& active) {
+  Status status = derived_->scheduleActive(active);
+  // The pass dirtied the readers of what it ran, and runs only `active` and its upstream: the readers elsewhere join
+  // the backlog, or they would stay behind with nothing to step them and the state would read settled. A sliced
+  // create stays out: the slicer steps it already, and a stream tick drains the backlog unbounded.
+  std::erase_if(backlog_, [this](NodeId node) { return !derived_->hasPendingWork(node); });
+  const std::vector<NodeId> deferred = derived_->deferredNodes();
+  for (const NodeId node : derived_->topologicalOrder()) {
+    if (derived_->hasPendingWork(node) && std::find(deferred.begin(), deferred.end(), node) == deferred.end()) {
+      backlog_.insert(node);
+    }
+  }
+  if (materializationPending()) {
+    armMaterializationTimer();
+  }
+  return status;
+}
+
+std::unordered_set<DatasetId> DataProcessorService::datasetsOf(const std::vector<TopicId>& topics) const {
+  std::unordered_set<DatasetId> datasets;
+  const auto engine_lock = engine_.lockEngine();
+  for (const TopicId topic : topics) {
+    if (const TopicStorage* storage = engine_.getTopicStorage(topic)) {
+      datasets.insert(storage->descriptor().dataset_id);
+    }
+  }
+  return datasets;
+}
+
+std::unordered_set<NodeId> DataProcessorService::nodesTouching(const std::unordered_set<DatasetId>& datasets) const {
+  std::unordered_set<NodeId> nodes;
+  if (datasets.empty()) {
+    return nodes;
+  }
+  for (const auto& [node, info] : nodeInfos()) {
+    if (std::any_of(info.datasets.begin(), info.datasets.end(), [&datasets](DatasetId dataset) {
+          return datasets.count(dataset) != 0;
+        })) {
+      nodes.insert(node);
+    }
+  }
+  return nodes;
+}
+
+std::unordered_set<NodeId> DataProcessorService::producersOf(
+    std::vector<TopicId> topics, const std::unordered_map<NodeId, NodeInfo>& infos) {
+  std::unordered_map<TopicId, NodeId> producer_of;
+  for (const auto& [node, info] : infos) {
+    for (const TopicId output : info.outputs) {
+      producer_of[output] = node;
+    }
+  }
+  std::unordered_set<NodeId> producers;
+  while (!topics.empty()) {
+    const auto producer = producer_of.find(topics.back());
+    topics.pop_back();
+    if (producer == producer_of.end() || !producers.insert(producer->second).second) {
+      continue;
+    }
+    const NodeInfo& info = infos.at(producer->second);
+    topics.insert(topics.end(), info.inputs.begin(), info.inputs.end());
+  }
+  return producers;
+}
+
+std::unordered_map<NodeId, DataProcessorService::NodeInfo> DataProcessorService::nodeInfos() const {
+  std::unordered_map<NodeId, NodeInfo> infos;
+  for (const auto& [output, recipe] : recipes_) {
+    NodeInfo& info = infos[recipe.node_id];
+    info.inputs = {recipe.input_topic_id};
+    info.outputs = {output};
+  }
+  for (const auto& [key, recipe] : transform_recipes_) {
+    (void)key;
+    NodeInfo& info = infos[recipe.node_id];
+    info.inputs = recipe.input_topic_ids;
+    info.outputs = recipe.output_topic_ids;
+    info.multi_input = recipe.input_topic_ids.size() > 1;
+    info.python = recipe.backend == "python";
+  }
+  const auto engine_lock = engine_.lockEngine();
+  for (auto& [node, info] : infos) {
+    (void)node;
+    for (const std::vector<TopicId>* topics : {&info.inputs, &info.outputs}) {
+      for (const TopicId topic : *topics) {
+        const TopicStorage* storage = engine_.getTopicStorage(topic);
+        if (storage != nullptr &&
+            std::find(info.datasets.begin(), info.datasets.end(), storage->descriptor().dataset_id) ==
+                info.datasets.end()) {
+          info.datasets.push_back(storage->descriptor().dataset_id);
+        }
+      }
+    }
+  }
+  return infos;
 }
 
 namespace {
@@ -396,6 +558,54 @@ std::optional<std::size_t> uniqueColumnForFieldPath(
 
 Expected<std::vector<TopicId>> DataProcessorService::rebindAndRecomputeForReplacedSources(
     const std::vector<TopicId>& replaced_inputs) {
+  Expected<std::vector<TopicId>> outputs = rebindAndRecompute(replaced_inputs);
+  // The replay ran what the refill dropped; a node it does not replay waited in the backlog, and the timer, finding
+  // nothing steppable meanwhile, stopped.
+  if (materializationPending()) {
+    armMaterializationTimer();
+  }
+  notifySettledIfChanged();
+  return outputs;
+}
+
+std::vector<TopicId> DataProcessorService::resetProcessorsForClearedSources(
+    const std::vector<TopicId>& cleared_sources) {
+  std::vector<TopicId> affected_outputs;
+  if (cleared_sources.empty() || (recipes_.empty() && transform_recipes_.empty())) {
+    return affected_outputs;
+  }
+
+  std::unordered_set<TopicId> affected(cleared_sources.begin(), cleared_sources.end());
+  std::vector<NodeId> affected_nodes;
+  forEachDependentProcessor(
+      affected, /*include_ephemeral_transforms=*/true,
+      [&affected_nodes, &affected_outputs](TopicId output_topic_id, const FilterRecipe& recipe) {
+        affected_nodes.push_back(recipe.node_id);
+        affected_outputs.push_back(output_topic_id);
+      },
+      [&affected_nodes, &affected_outputs](const std::string&, const TransformRecipe& recipe) {
+        affected_nodes.push_back(recipe.node_id);
+        affected_outputs.insert(affected_outputs.end(), recipe.output_topic_ids.begin(), recipe.output_topic_ids.end());
+      });
+
+  if (!affected_nodes.empty()) {
+    for (const NodeId node : affected_nodes) {
+      backlog_.erase(node);
+      derived_->dropPendingWork(node);
+    }
+    if (Status recomputed = derived_->recomputeBatch(PJ::Span<const NodeId>(affected_nodes)); !recomputed.has_value()) {
+      qWarning().noquote() << "resetProcessorsForClearedSources:" << QString::fromStdString(recomputed.error());
+    }
+    reportTransformFailures();
+  }
+  if (materializationPending()) {
+    armMaterializationTimer();
+  }
+  notifySettledIfChanged();
+  return affected_outputs;
+}
+
+Expected<std::vector<TopicId>> DataProcessorService::rebindAndRecompute(const std::vector<TopicId>& replaced_inputs) {
   std::vector<TopicId> affected_outputs;
   if (replaced_inputs.empty() || (recipes_.empty() && transform_recipes_.empty())) {
     return affected_outputs;
@@ -567,6 +777,8 @@ std::vector<DataProcessorService::FilterRecipe> DataProcessorService::recipes() 
     (void)out_tid;
     out.push_back(recipe);
   }
+  std::ranges::sort(
+      out, {}, [](const FilterRecipe& recipe) { return std::tie(recipe.output_name, recipe.dataset_id); });
   return out;
 }
 
@@ -732,12 +944,29 @@ std::string DataProcessorService::readBackInputName(
   if (binding.dataset_source.empty() || resolveInputField(bare, std::nullopt, &ambiguous).has_value() || !ambiguous) {
     return bare;
   }
-  // Echoed under the dataset's label, which a caller can send back, unless a longer label shadows that prefix.
-  const std::string label = engine_.datasetLabel(binding.dataset_id);
-  const std::string qualified = sdk::qualifiedSeriesName(label, bare);
-  const bool round_trips =
-      !label.empty() && splitDatasetQualifier(qualified, engine_.datasetLabels()).dataset_source == label;
-  return round_trips ? qualified : bare;
+  return addressableQualifiedName(engine_.datasetLabel(binding.dataset_id), bare, engine_.datasetLabels())
+      .value_or(bare);
+}
+
+std::optional<std::string> DataProcessorService::severalDatasetsInputError(const std::string& bare) const {
+  std::vector<DatasetId> resolving;
+  for (const DatasetId ds : engine_.listDatasets()) {
+    if (resolveInputField(bare, ds).has_value()) {
+      resolving.push_back(ds);
+    }
+  }
+  if (resolving.size() < 2) {
+    return std::nullopt;
+  }
+  const std::vector<std::string> labels = engine_.datasetLabels();
+  std::vector<std::string> candidates;
+  for (const DatasetId ds : resolving) {
+    std::optional<std::string> qualified = addressableQualifiedName(engine_.datasetLabel(ds), bare, labels);
+    if (qualified.has_value() && std::find(candidates.begin(), candidates.end(), *qualified) == candidates.end()) {
+      candidates.push_back(std::move(*qualified));
+    }
+  }
+  return "pj.data_processors: " + severalDatasetsInputMessage(bare, candidates);
 }
 
 std::optional<DataProcessorService::ResolvedInput> DataProcessorService::resolveInputField(
@@ -925,6 +1154,29 @@ Status DataProcessorService::validateScript(
   return PJ::okStatus();
 }
 
+Expected<std::optional<std::size_t>> DataProcessorService::transformHoldClock(
+    const std::string& script, const std::string& class_id, const std::string& params_json) const {
+  const auto backend = inferTransformBackend(script);
+  if (!backend.has_value()) {
+    return PJ::unexpected(backend.error());
+  }
+  const auto compiled = *backend == "python" ? scripting::FilterCatalogue(scripting::makePythonEngine())
+                                                   .makeMimoFromSource(script, class_id, params_json, 1)
+                        : filter_catalogue_  ? filter_catalogue_->makeMimoFromSource(script, class_id, params_json, 1)
+                                             : scripting::FilterCatalogue(scripting::makeLuauEngine())
+                                                   .makeMimoFromSource(script, class_id, params_json, 1);
+  if (!compiled.has_value()) {
+    return PJ::unexpected(compiled.error());
+  }
+  if ((*compiled)->failed()) {
+    return PJ::unexpected((*compiled)->error());
+  }
+  if ((*compiled)->joinPolicy() != JoinPolicy::kHold) {
+    return std::optional<std::size_t>{};
+  }
+  return std::optional<std::size_t>{(*compiled)->holdJoin().clock_input};
+}
+
 namespace {
 
 // A grouped MIMO output is requested EXPLICITLY as a single structured `outputs` entry "<topic>:<f1>,<f2>,...,<fN>":
@@ -1069,6 +1321,9 @@ Expected<DataProcessorService::TransformRecipe> DataProcessorService::installTra
       }
     }
     if (!resolved.has_value()) {
+      if (std::optional<std::string> several = severalDatasetsInputError(in_name)) {
+        return PJ::unexpected(std::move(*several));
+      }
       std::string msg = "pj.data_processors: input topic/field not found: " + in_name;
       if (in_name.find(':') != std::string::npos) {
         msg += " (if the part before ':' was meant as a dataset qualifier, no loaded dataset has that label)";
@@ -1163,6 +1418,13 @@ Expected<DataProcessorService::TransformRecipe> DataProcessorService::installTra
       return PJ::unexpected(mimo_op->error());
     }
   }
+  // A multi-input node reads its inputs whole before it runs: over a producer with work left, a hold join would write
+  // stale held values and replay at each of the producer's later slices.
+  if (input_topic_ids.size() > 1) {
+    for (const TopicId input : input_topic_ids) {
+      finishPendingMaterialization(input);
+    }
+  }
   // 6. Existing-key edits may exchange only the implementation. Keeping the
   // exact graph identity preserves plot keys and downstream edges.
   if (existing != transform_recipes_.end()) {
@@ -1193,6 +1455,11 @@ Expected<DataProcessorService::TransformRecipe> DataProcessorService::installTra
     }
     recipe.node_id = old.node_id;
     recipe.output_topic_ids = old.output_topic_ids;
+    // As for a new preview below: the replaced preview is read right back.
+    if (recipe.ephemeral && derived_->releaseHeldRows(recipe.node_id)) {
+      (void)scheduleActive({recipe.node_id});
+      reportTransformFailures();
+    }
     existing->second = recipe;
     announceRewrittenOutputs(outputsWithDependents(recipe.node_id));
     return recipe;
@@ -1221,8 +1488,15 @@ Expected<DataProcessorService::TransformRecipe> DataProcessorService::installTra
       materialized = PJ::unexpected(first_slice.error());
     }
   } else {
-    derived_->onSourceCommitted(input_topic_ids);
-    materialized = derived_->scheduleAll();
+    // The new node and its upstream only: a load's backlog elsewhere stays with the slicer.
+    materialized = scheduleActive({*node});
+    // A preview's caller reads the whole output right back: a hold join writes the rows it held for a live input.
+    // Whatever the pass reported, since the failure may be another node's.
+    if (recipe.ephemeral && derived_->releaseHeldRows(*node)) {
+      if (Status released = scheduleActive({*node}); materialized.has_value()) {
+        materialized = std::move(released);
+      }
+    }
   }
   if (!materialized.has_value()) {
     reportTransformFailures();
@@ -1268,76 +1542,209 @@ void DataProcessorService::armMaterializationTimer() {
     materialize_timer_->setInterval(0);
     QObject::connect(materialize_timer_.get(), &QTimer::timeout, materialize_timer_.get(), [this]() {
       if (!stepMaterialization()) {
-        materialize_timer_->start();
+        materialize_timer_->start(materializationInterval());
       }
     });
   }
-  materialize_timer_->start();
+  materialize_timer_->start(materializationInterval());
+  notifySettledIfChanged();
+}
+
+std::chrono::milliseconds DataProcessorService::materializationInterval() const {
+  const bool loading = session_ != nullptr && session_->hasActiveIngests();
+  return loading ? kMaterializationWriterGap : std::chrono::milliseconds{0};
 }
 
 bool DataProcessorService::materializationPending() const {
-  return !derived_->deferredNodes().empty();
+  return !derived_->deferredNodes().empty() ||
+         std::any_of(backlog_.begin(), backlog_.end(), [this](NodeId node) { return derived_->hasPendingWork(node); });
 }
 
-bool DataProcessorService::stepMaterialization(std::chrono::nanoseconds budget) {
+uint64_t DataProcessorService::setSliceRowBudgetForTest(uint64_t rows) {
+  return std::exchange(slice_row_budget_for_test, rows);
+}
+
+void DataProcessorService::notifySettledIfChanged() {
+  const bool settled = !materializationPending();
+  if (settled == settled_) {
+    return;
+  }
+  settled_ = settled;
+  if (settled_sink_) {
+    settled_sink_(settled);
+  }
+}
+
+void DataProcessorService::dropBacklogOf(const std::vector<TopicId>& replaced_sources) {
+  std::unordered_set<TopicId> affected(replaced_sources.begin(), replaced_sources.end());
+  std::vector<NodeId> replayed;
+  forEachDependentProcessor(
+      affected, /*include_ephemeral_transforms=*/true,
+      [&replayed](TopicId, const FilterRecipe& recipe) { replayed.push_back(recipe.node_id); },
+      [&replayed](const std::string&, const TransformRecipe& recipe) { replayed.push_back(recipe.node_id); });
+  for (const NodeId node : replayed) {
+    backlog_.erase(node);
+    derived_->dropPendingWork(node);
+  }
+  notifySettledIfChanged();
+}
+
+DataProcessorService::SliceResult DataProcessorService::stepPending(std::chrono::nanoseconds budget, bool unbounded) {
+  SliceResult result;
+  std::erase_if(backlog_, [this](NodeId node) { return !derived_->hasNode(node); });
+  std::unordered_set<NodeId> pending(backlog_.begin(), backlog_.end());
+  for (const NodeId node : derived_->deferredNodes()) {
+    pending.insert(node);
+  }
+  if (pending.empty()) {
+    return result;
+  }
+  const bool row_budget = !unbounded && slice_row_budget_for_test != 0;
+  if (unbounded || row_budget) {
+    budget = kUnboundedStep;  // the test seam's slices end on rows alone, whatever the machine's speed
+  }
+  uint64_t rows_left = row_budget ? slice_row_budget_for_test : std::numeric_limits<uint64_t>::max();
   const auto deadline = std::chrono::steady_clock::now() + budget;
   const auto remaining = [deadline]() {
     return std::max<std::chrono::nanoseconds>(
         deadline - std::chrono::steady_clock::now(), std::chrono::nanoseconds::zero());
   };
-  reportTransformFailures();
-  std::vector<TopicId> ended_outputs;
-  for (const NodeId node : derived_->deferredNodes()) {
-    if (remaining() == std::chrono::nanoseconds::zero()) {
+
+  const std::unordered_map<NodeId, NodeInfo> infos = nodeInfos();
+  std::unordered_map<TopicId, std::vector<NodeId>> readers_of;
+  for (const auto& [node, info] : infos) {
+    for (const TopicId input : info.inputs) {
+      readers_of[input].push_back(node);
+    }
+  }
+  const auto refilling = [this](const NodeInfo& info) {
+    return session_ != nullptr && std::any_of(info.datasets.begin(), info.datasets.end(), [this](DatasetId dataset) {
+             return session_->refillOpen(dataset);
+           });
+  };
+  // A multi-input node waits until nothing upstream of it has work left: a hold join run over a lagging producer
+  // writes stale held values, and each later slice of that producer then lands behind its watermark and replays it
+  // whole (quadratic in the backlog). A single-input node follows its producer within the slice. In topological order
+  // a slice ends at the first node it cuts short, so this matters only for a producer the pass skipped.
+  const auto upstream_pending = [&](const NodeInfo& info) {
+    const std::unordered_set<NodeId> upstream = producersOf(info.inputs, infos);
+    return std::any_of(upstream.begin(), upstream.end(), [&pending](NodeId node) { return pending.count(node) != 0; });
+  };
+
+  for (const NodeId node : derived_->topologicalOrder()) {
+    if (pending.count(node) == 0) {
+      continue;
+    }
+    if (remaining() == std::chrono::nanoseconds::zero() || rows_left == 0) {
       break;
     }
-    std::vector<NodeId> chained;
-    const std::vector<TopicId> outputs = outputsWithDependents(node, &chained);
-    const Expected<bool> done = derived_->materializeStep(node, remaining());
+    const auto info_it = infos.find(node);
+    const NodeInfo* info = info_it != infos.end() ? &info_it->second : nullptr;
+    if (info != nullptr && (refilling(*info) || (info->multi_input && upstream_pending(*info)))) {
+      continue;
+    }
+    if (!derived_->hasPendingWork(node)) {
+      backlog_.erase(node);
+      pending.erase(node);
+      continue;
+    }
+    uint64_t fed = 0;
+    const Expected<bool> done = derived_->materializeStep(
+        node,
+        IncrementalEngine::StepLimits{
+            .budget = remaining(),
+            .rows_per_clock_check = info != nullptr && info->python ? 1U : 16U,
+            .max_rows = rows_left},
+        &fed);
+    rows_left -= std::min(fed, rows_left);
+    result.stepped_any = true;
+    // A node with nothing new (fed 0) changed no output: announcing it would mark the rules reading it stale.
+    if (info != nullptr && (fed > 0 || !done.has_value())) {
+      result.stepped_outputs.insert(result.stepped_outputs.end(), info->outputs.begin(), info->outputs.end());
+      if (!done.has_value() || *done) {
+        result.ended_outputs.insert(result.ended_outputs.end(), info->outputs.begin(), info->outputs.end());
+      }
+      // Its readers have new rows to take: they join the backlog, and come later in this order.
+      std::vector<TopicId> frontier = info->outputs;
+      while (!frontier.empty()) {
+        const TopicId output = frontier.back();
+        frontier.pop_back();
+        const auto readers = readers_of.find(output);
+        if (readers == readers_of.end()) {
+          continue;
+        }
+        for (const NodeId reader : readers->second) {
+          if (backlog_.insert(reader).second) {
+            pending.insert(reader);
+            const NodeInfo& reader_info = infos.at(reader);
+            frontier.insert(frontier.end(), reader_info.outputs.begin(), reader_info.outputs.end());
+          }
+        }
+      }
+    }
     if (!done.has_value() || *done) {
-      ended_outputs.insert(ended_outputs.end(), outputs.begin(), outputs.end());
+      backlog_.erase(node);
+      pending.erase(node);
     }
-    // Processors chained on the growing output follow it within the same budget. One
-    // the budget leaves behind is deferred itself and continues on a later tick.
-    for (const NodeId dependent : chained) {
-      (void)derived_->materializeStep(dependent, remaining());
-    }
-    unannounced_outputs_.insert(outputs.begin(), outputs.end());
   }
+  return result;
+}
+
+bool DataProcessorService::stepMaterialization(std::chrono::nanoseconds budget) {
   reportTransformFailures();
-  const bool idle = !materializationPending();
-  if (!ended_outputs.empty() || idle ||
+  const SliceResult slice = stepPending(budget, /*unbounded=*/false);
+  unannounced_outputs_.insert(slice.stepped_outputs.begin(), slice.stepped_outputs.end());
+  reportTransformFailures();
+  // Nothing steppable is idle too: the work left waits for a reload's end, which replays it or re-arms the timer.
+  const bool idle = !materializationPending() || !slice.stepped_any;
+  if (!slice.ended_outputs.empty() || idle ||
       std::chrono::steady_clock::now() - last_announcement_ >= kMaterializationNotifyInterval) {
     announceGrownOutputs();
   }
-  announceChangedOutputs(ended_outputs);
+  announceChangedOutputs(slice.ended_outputs);
+  notifySettledIfChanged();
   return idle;
 }
 
 void DataProcessorService::finishPendingMaterialization(TopicId read) {
-  // A step's budget only bounds its wall time, so an unbounded one runs to completion.
-  constexpr std::chrono::hours kUnbounded{24};
+  const std::unordered_map<NodeId, NodeInfo> infos = nodeInfos();
+  const std::unordered_set<NodeId> upstream = producersOf({read}, infos);
   std::vector<TopicId> finished;
-  for (const NodeId node : derived_->deferredNodes()) {
-    std::vector<NodeId> chained;
-    const std::vector<TopicId> outputs = outputsWithDependents(node, &chained);
-    if (std::find(outputs.begin(), outputs.end(), read) == outputs.end()) {
+  for (const NodeId node : derived_->topologicalOrder()) {
+    if (upstream.count(node) == 0 || !derived_->hasPendingWork(node)) {
       continue;
     }
     if (finished.empty()) {
       reportTransformFailures();
     }
-    (void)derived_->materializeStep(node, kUnbounded);
-    for (const NodeId dependent : chained) {
-      (void)derived_->materializeStep(dependent, kUnbounded);
+    uint64_t fed = 0;
+    const Expected<bool> done =
+        derived_->materializeStep(node, IncrementalEngine::StepLimits{.budget = kUnboundedStep}, &fed);
+    backlog_.erase(node);
+    if (fed == 0 && done.has_value()) {
+      continue;  // nothing new: no output changed, so nothing to announce and no reader to step
     }
-    unannounced_outputs_.insert(outputs.begin(), outputs.end());
-    finished.insert(finished.end(), outputs.begin(), outputs.end());
+    const NodeInfo& info = infos.at(node);
+    finished.insert(finished.end(), info.outputs.begin(), info.outputs.end());
+    // Its readers off the path to `read` took nothing yet: the slicer steps them.
+    for (const auto& [reader, reader_info] : infos) {
+      if (upstream.count(reader) == 0 &&
+          std::any_of(reader_info.inputs.begin(), reader_info.inputs.end(), [&info](TopicId input) {
+            return std::find(info.outputs.begin(), info.outputs.end(), input) != info.outputs.end();
+          })) {
+        backlog_.insert(reader);
+      }
+    }
   }
   if (!finished.empty()) {
+    unannounced_outputs_.insert(finished.begin(), finished.end());
     reportTransformFailures();
     announceGrownOutputs();
     announceChangedOutputs(finished);
+    if (materializationPending()) {
+      armMaterializationTimer();
+    }
+    notifySettledIfChanged();
   }
 }
 
@@ -1696,6 +2103,123 @@ void DataProcessorService::clearTransformsForDataset(DatasetId dataset_id) {
   }
 }
 
+DataProcessorService::DetachedProcessors DataProcessorService::detachProcessorsOf(
+    const std::vector<DatasetId>& datasets) {
+  DetachedProcessors detached;
+  std::vector<TopicId> topics;
+  for (const DatasetId dataset : datasets) {
+    const std::vector<TopicId> listed = engine_.listTopics(dataset);
+    topics.insert(topics.end(), listed.begin(), listed.end());
+  }
+  // Every processor the removal takes down, a reader of the anchor's series fed by a source too.
+  const std::vector<TopicId> outputs = dependentProcessorOutputs(topics);
+  const std::unordered_set<TopicId> removed(outputs.begin(), outputs.end());
+  {
+    const auto engine_lock = engine_.lockEngine();
+    for (const auto& [output_topic_id, recipe] : recipes_) {
+      const TopicStorage* input = engine_.getTopicStorage(recipe.input_topic_id);
+      if (!removed.contains(output_topic_id) || input == nullptr) {
+        continue;
+      }
+      const std::string& topic = input->descriptor().name;
+      detached.filters.emplace_back(
+          recipe.input_field_path.empty() ? topic : topic + "/" + recipe.input_field_path,
+          PersistedFilter{
+              .input_topic_id = recipe.input_topic_id,
+              .dataset_id = recipe.dataset_id,
+              .input_column_index = recipe.input_column_index,
+              .processor_id = recipe.processor_id,
+              .params_json = recipe.processor ? recipe.processor->saveParams() : std::string("{}"),
+              .filter_source = recipe.filter_source,
+              .output_name = recipe.output_name,
+          });
+    }
+  }
+  // In `datasets` order, then by output name: of two sources' filters of one name, the first source's is kept.
+  const auto rank = [&datasets](DatasetId dataset) { return std::ranges::find(datasets, dataset) - datasets.begin(); };
+  std::ranges::sort(detached.filters, {}, [&rank](const auto& entry) {
+    return std::pair(rank(entry.second.dataset_id), entry.second.output_name);
+  });
+  for (const auto& [key, recipe] : transform_recipes_) {
+    (void)key;
+    if (!recipe.ephemeral && std::any_of(
+                                 recipe.output_topic_ids.begin(), recipe.output_topic_ids.end(),
+                                 [&removed](TopicId output) { return removed.contains(output); })) {
+      detached.transforms.push_back(recipe);
+    }
+  }
+  if (const Status taken = removeProcessorsDependingOn(topics); !taken.has_value()) {
+    qWarning().noquote() << "detachProcessorsOf:" << QString::fromStdString(taken.error());
+  }
+  return detached;
+}
+
+void DataProcessorService::reattachProcessors(DetachedProcessors detached) {
+  // A filter goes where its dataset's data is now (DataEngine::mergeDestination); a transform's bindings resolve
+  // there through SessionManager::resolveDatasetIdentity, and installTransform records what they resolved to.
+  std::map<std::pair<DatasetId, std::string>, std::string> filter_failures;
+  std::map<std::string, std::string> transform_failures;
+  // A filter may read a transform's output and the other way round: install what resolves until nothing more does.
+  for (bool progress = true; progress;) {
+    progress = false;
+    for (auto entry = detached.filters.begin(); entry != detached.filters.end();) {
+      const auto& [input, filter] = *entry;
+      const DatasetId dataset = engine_.mergeDestination(filter.dataset_id).value_or(filter.dataset_id);
+      const std::pair failure_key{dataset, filter.output_name};
+      if (isFilterLive(dataset, filter.output_name)) {
+        // The anchor's own filter of that name, or an earlier source's, wins.
+        filter_failures[failure_key] = "the merged dataset has a filter of that name";
+        entry = detached.filters.erase(entry);
+        continue;
+      }
+      Status installed = PJ::unexpected("input " + input + " not found");
+      if (const std::optional<ResolvedInput> resolved = resolveInputField(input, dataset); resolved.has_value()) {
+        if (auto processor = makeRestoredProcessor(filter.processor_id, filter.params_json, filter.filter_source)) {
+          const auto applied =
+              applyFilter(resolved->topic_id, dataset, std::move(processor), filter.output_name, resolved->column);
+          installed = applied.has_value() ? PJ::okStatus() : Status(PJ::unexpected(applied.error()));
+        } else {
+          installed = PJ::unexpected("unknown filter " + filter.processor_id);
+        }
+      }
+      if (installed.has_value()) {
+        filter_failures.erase(failure_key);
+        entry = detached.filters.erase(entry);
+        progress = true;
+      } else {
+        filter_failures[failure_key] = installed.error();
+        ++entry;
+      }
+    }
+    for (auto recipe = detached.transforms.begin(); recipe != detached.transforms.end();) {
+      if (const auto restored = restoreTransform(*recipe); restored.has_value()) {
+        transform_failures.erase(recipe->key);
+        recipe = detached.transforms.erase(recipe);
+        progress = true;
+      } else {
+        transform_failures[recipe->key] = restored.error();
+        ++recipe;
+      }
+    }
+  }
+  const auto report = [this](const std::string& name, const std::string& reason) {
+    const std::string message =
+        "The merge removed " + name + ", which no longer installs on the merged dataset: " + reason;
+    if (diagnostic_sink_) {
+      diagnostic_sink_(
+          Diagnostic{.level = DiagnosticLevel::kWarning, .source = "Data Processors", .id = name, .message = message});
+    } else {
+      qWarning().noquote() << QString::fromStdString(message);
+    }
+  };
+  for (const auto& [key, reason] : filter_failures) {
+    report("filter '" + key.second + "'", reason);
+  }
+  for (const auto& [key, reason] : transform_failures) {
+    report("transform '" + key + "'", reason);
+  }
+}
+
 std::vector<std::string> DataProcessorService::transformIdsForPlugin(std::string_view plugin_id) const {
   std::vector<std::string> ids;
   for (const auto& [key, recipe] : transform_recipes_) {
@@ -1748,6 +2272,7 @@ std::vector<DataProcessorService::TransformRecipe> DataProcessorService::transfo
     }
     out.push_back(recipe);
   }
+  std::ranges::sort(out, {}, &TransformRecipe::key);
   return out;
 }
 

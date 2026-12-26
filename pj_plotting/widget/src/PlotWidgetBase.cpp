@@ -30,7 +30,9 @@
 #include <QWheelEvent>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <utility>
@@ -158,8 +160,30 @@ class PlotWidgetBase::QwtPlotPimpl : public QwtPlot {
   // nothing to change (DatastoreCurveAdapter::setRectOfInterest returns early on the same window).
   void replot() override {
     updateAxes();
+    parent->reconcileZoomLimits();
     parent->beforeCanvasReplot();
     QwtPlot::replot();
+  }
+
+  // Each end of the X axis keeps the room its widest tick label would overhang there
+  // (QwtScaleWidget::setMinBorderDist). Without it the aligned canvas gives up that room only while a label sits near
+  // an end, so a scrolling plot shrinks and regrows its canvas at every tick step, by up to half a label. XY plots
+  // reserve nothing: their X does not scroll with time, and a narrower canvas would make the keep-ratio fit widen every
+  // restored view.
+  void updateLayout() override {
+    QwtScaleWidget* x_axis = axisWidget(QwtPlot::xBottom);
+    const QwtScaleDraw* draw = x_axis->scaleDraw();
+    double start = 0.0;
+    double end = 0.0;
+    if (!parent->isXYPlot()) {
+      for (const double tick : draw->scaleDiv().ticks(QwtScaleDiv::MajorTick)) {
+        const QRectF label = draw->labelRect(x_axis->font(), tick);
+        start = std::max(start, -label.left());
+        end = std::max(end, label.right());
+      }
+    }
+    x_axis->setMinBorderDist(static_cast<int>(std::ceil(start)), static_cast<int>(std::ceil(end)));
+    QwtPlot::updateLayout();
   }
 
   ~QwtPlotPimpl() override {
@@ -392,9 +416,16 @@ PlotWidgetBase::CurveInfo* PlotWidgetBase::addCurve(
 }
 
 void PlotWidgetBase::removeCurve(const QString& title) {
+  // The source_name is the curve's identity, so it wins over another curve's title spelled the same, as in
+  // curveFromTitle.
   auto it = std::find_if(plot_->curve_list.begin(), plot_->curve_list.end(), [&title](const CurveInfo& info) {
-    return info.curve != nullptr && (info.curve->title().text() == title || info.source_name == title);
+    return info.curve != nullptr && info.source_name == title;
   });
+  if (it == plot_->curve_list.end()) {
+    it = std::find_if(plot_->curve_list.begin(), plot_->curve_list.end(), [&title](const CurveInfo& info) {
+      return info.curve != nullptr && info.curve->title().text() == title;
+    });
+  }
   if (it == plot_->curve_list.end()) {
     return;
   }
@@ -502,7 +533,6 @@ void PlotWidgetBase::syncMarkerColor(const CurveInfo& info) {
 }
 
 void PlotWidgetBase::resetZoom() {
-  updateMaximumZoomArea();
   applyRectToAxes(maxZoomRect());
   replot();
 }
@@ -529,8 +559,15 @@ Range<double> PlotWidgetBase::getVisualizationRangeX() const {
   }
 
   if (left > right) {
-    left = 0.0;
-    right = 0.0;
+    // No data yet: zero width, so xmlSaveState writes no <range> and a reload fits once the data arrives.
+    return Range<double>{.min = 0.0, .max = 0.0};
+  }
+  // One instant (a single sample, or every curve at one X) would collapse the axis to zero width, which shows nothing
+  // and saves no <range>: a time axis gets 1 s around it, as the State Transitions strip, an XY value axis the +-0.1 a
+  // flat Y gets.
+  if (left == right) {
+    const double half_width = isXYPlot() ? 0.1 : 0.5;
+    return Range<double>{.min = left - half_width, .max = right + half_width};
   }
 
   if (isXYPlot() && std::abs(right - left) > std::numeric_limits<double>::epsilon()) {
@@ -542,6 +579,9 @@ Range<double> PlotWidgetBase::getVisualizationRangeX() const {
 }
 
 Range<double> PlotWidgetBase::getVisualizationRangeY(Range<double> range_x) const {
+  if (y_limits_.min.has_value() && y_limits_.max.has_value()) {
+    return Range<double>{.min = *y_limits_.min, .max = *y_limits_.max};
+  }
   double bottom = std::numeric_limits<double>::max();
   double top = std::numeric_limits<double>::lowest();
 
@@ -579,7 +619,34 @@ Range<double> PlotWidgetBase::getVisualizationRangeY(Range<double> range_x) cons
   if (margin == 0.0) {
     margin = 0.1;
   }
-  return Range<double>{.min = bottom - margin, .max = top + margin};
+  bottom -= margin;
+  top += margin;
+  // A fixed edge wins. The free edge stays clear of it: on or past it (all the data beyond the fixed edge) the range
+  // would have zero height, which Qwt draws as an empty scale.
+  const auto clearance = [margin](double edge) { return std::max(margin, std::abs(edge) * 0.025); };
+  if (y_limits_.min.has_value()) {
+    bottom = *y_limits_.min;
+    if (top <= bottom) {
+      top = bottom + clearance(bottom);
+    }
+  }
+  if (y_limits_.max.has_value()) {
+    top = *y_limits_.max;
+    if (bottom >= top) {
+      bottom = top - clearance(top);
+    }
+  }
+  return Range<double>{.min = bottom, .max = top};
+}
+
+bool PlotWidgetBase::setYLimits(YLimits limits) {
+  const auto finite = [](const std::optional<double>& edge) { return !edge.has_value() || std::isfinite(*edge); };
+  if (!finite(limits.min) || !finite(limits.max) ||
+      (limits.min.has_value() && limits.max.has_value() && *limits.min >= *limits.max)) {
+    return false;
+  }
+  y_limits_ = limits;
+  return true;
 }
 
 void PlotWidgetBase::setModeXY(bool enable) {
@@ -617,7 +684,6 @@ void PlotWidgetBase::applyTimeAxisFormat() {
   // re-divides the ticks.
   engine->setAttribute(QwtScaleEngine::Floating, true);
   plot_->setAxisScaleEngine(QwtPlot::xBottom, engine);
-  timeAxisFormatChanged();
   replot();
 }
 
@@ -708,8 +774,45 @@ QRectF PlotWidgetBase::requestedView() const {
   return view;
 }
 
-QRectF PlotWidgetBase::maxZoomRect() const noexcept {
+QRectF PlotWidgetBase::maxZoomRect() {
+  reconcileZoomLimits();
   return max_zoom_rect_;
+}
+
+void PlotWidgetBase::reconcileZoomLimits() {
+  std::vector<std::uint64_t> inputs = zoomLimitInputs();
+  if (inputs != zoom_limit_inputs_) {
+    zoom_limit_inputs_ = std::move(inputs);
+    updateMaximumZoomArea();
+  }
+}
+
+std::vector<std::uint64_t> PlotWidgetBase::zoomLimitInputs() const {
+  std::vector<std::uint64_t> inputs;
+  inputs.reserve(4 + (7 * curveList().size()));
+  const bool fit_canvas = isXYPlot() && keep_aspect_ratio_;
+  inputs.push_back((isXYPlot() ? 1U : 0U) | (fit_canvas ? 2U : 0U));
+  for (const std::optional<double>& edge : {y_limits_.min, y_limits_.max}) {
+    inputs.push_back(edge.has_value() ? std::bit_cast<std::uint64_t>(*edge) : ~std::uint64_t{0});
+  }
+  if (fit_canvas) {
+    const QSize canvas = plot_->canvas()->contentsRect().size();
+    inputs.push_back(
+        (std::uint64_t{static_cast<std::uint32_t>(canvas.width())} << 32U) |
+        static_cast<std::uint32_t>(canvas.height()));
+  }
+  for (const auto& info : curveList()) {
+    const bool visible = info.curve != nullptr && info.curve->isVisible() && info.curve->data() != nullptr;
+    inputs.push_back(reinterpret_cast<std::uintptr_t>(info.curve));
+    inputs.push_back(visible ? 1U : 0U);
+    if (visible) {
+      const QRectF rect = info.curve->data()->boundingRect();
+      for (const double value : {rect.left(), rect.top(), rect.width(), rect.height()}) {
+        inputs.push_back(std::bit_cast<std::uint64_t>(value));
+      }
+    }
+  }
+  return inputs;
 }
 
 bool PlotWidgetBase::keepRatioXY() const noexcept {
@@ -731,8 +834,6 @@ void PlotWidgetBase::setKeepRatioXY(bool active) {
     applyRectKeepingRatio(currentBoundingRect());
     replot();
   } else {
-    // resetZoom() refreshes the max bounds first: data may have changed since the last reset, so the cached
-    // max_zoom_rect_ could be stale.
     resetZoom();
   }
 }
@@ -1009,8 +1110,15 @@ void PlotWidgetBase::updateMaximumZoomArea() {
     }
   }
 
-  magnifier()->setAxisLimits(QwtPlot::xBottom, max_rect.left(), max_rect.right());
-  magnifier()->setAxisLimits(QwtPlot::yLeft, max_rect.bottom(), max_rect.top());
+  // Without data the rect is a placeholder frame, not a bound: the wheel stays free.
+  if (hasUsableCurveData()) {
+    magnifier()->setAxisLimits(QwtPlot::xBottom, max_rect.left(), max_rect.right());
+    magnifier()->setAxisLimits(QwtPlot::yLeft, max_rect.bottom(), max_rect.top());
+  } else {
+    for (const int axis : {QwtPlot::xBottom, QwtPlot::yLeft}) {
+      magnifier()->setAxisLimits(axis, std::numeric_limits<double>::lowest(), std::numeric_limits<double>::max());
+    }
+  }
   zoomer()->keepAspectRatio(isXYPlot() && keep_aspect_ratio_);
   max_zoom_rect_ = max_rect;
 }

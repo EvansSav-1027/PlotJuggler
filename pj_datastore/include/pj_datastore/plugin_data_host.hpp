@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "pj_base/expected.hpp"
 #include "pj_base/plugin_data_api.h"
@@ -21,6 +22,7 @@ namespace PJ {
 
 class DataEngine;
 class ObjectStore;
+struct ObjectTopicId;
 struct DatastoreSourceWriteHostState;
 struct DatastoreSourceObjectWriteHostState;
 struct DatastoreParserWriteHostState;
@@ -88,6 +90,11 @@ class DatastoreSourceObjectWriteHost {
   // Routes later pushes to `target` (the streaming pause/resume swap). Not owning: keep it alive while the host can
   // still receive pushes.
   void setTarget(ObjectStore* target) noexcept;
+
+  // Every topic this host registers goes into the store it was built on and is mirrored into `secondary` with the
+  // same id, so a handle stays valid across setTarget() swaps between the two. Set before the plugin's first call;
+  // nullptr stops mirroring. Not owning.
+  void setSecondaryStore(ObjectStore* secondary) noexcept;
 
  private:
   std::unique_ptr<DatastoreSourceObjectWriteHostState> state_;
@@ -178,7 +185,12 @@ class DatastoreToolboxHost {
   DatastoreToolboxHost& operator=(DatastoreToolboxHost&&) noexcept;
 
   [[nodiscard]] PJ_toolbox_host_t raw() noexcept;
-  void flushPending();
+  /// Commits the rows written so far and returns the topics that took some (DataWriter::commitRows).
+  std::vector<TopicId> flushPending();
+  /// The object topics that gained an entry through push_owned_object since the previous call, then forgets them. The
+  /// ObjectStore owns each topic's dataset and type (`ObjectStore::descriptor`). Thread-safe against the plugin's
+  /// pushes.
+  [[nodiscard]] std::vector<ObjectTopicId> takeObjectWrittenTopics();
 
  private:
   std::unique_ptr<DatastoreToolboxHostState> state_;

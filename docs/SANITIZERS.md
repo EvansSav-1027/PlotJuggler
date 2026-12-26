@@ -17,15 +17,18 @@ equivalent and the command-line option wins. The default is `none`.
 
 ## One builder image, two compilers
 
-All diagnostic lanes run in the existing `pj4-appimage-builder` container
-(Ubuntu 22.04). There is no sanitizer-specific image: the local builder already
-contains Qt and the Release Conan dependency closure, and every lane
-reuses them. The instrumented lanes rebuild PJ4 and the pinned SDK from source.
+CI and the container wrapper run every diagnostic lane in the existing
+`pj4-appimage-builder` container (Ubuntu 22.04); a host without Clang runs `asan`
+and `tsan` with its own GCC (see the GCC fallback below). There is no
+sanitizer-specific image: the local builder already contains Qt and the
+Release Conan dependency closure, and every lane reuses them. The instrumented
+lanes rebuild PJ4 and the pinned SDK from source.
 
 | Lanes | Compiler |
 | --- | --- |
 | Ordinary builds, packaging, release | **GCC 11.4**, the image default and the compiler PJ4 ships with |
 | `asan`, `tsan`, `msan` | **Clang 22** from LLVM's apt repository, provisioned per run |
+| `asan`, `tsan` on a host without a recent enough Clang | the host **GCC** (the GCC fallback below) |
 
 The instrumented lanes do not use GCC 11:
 
@@ -37,7 +40,9 @@ The instrumented lanes do not use GCC 11:
 - **MemorySanitizer** exists only in Clang.
 - **One compiler for all instrumentation.** Code instrumented for one compiler's
   sanitizer runtime cannot be loaded into a process running another's, so the
-  app, the SDK sources and the plugins are all built with the same Clang.
+  app, the SDK sources and the plugins are all built with the same Clang. The
+  GCC fallback keeps that rule by building no plugins: its process holds only
+  GCC-instrumented code.
 
 Clang comes from LLVM's apt repository (apt.llvm.org), not from Ubuntu 22.04's
 archive, whose newest is clang-15. Clang 15 fails twice: it cannot compile C++20
@@ -70,6 +75,14 @@ not moved since the previous nightly run (`main-changed.yml`), and on manual
 dispatch. It uses the same `ubuntu-22.04` runner as `linux-ci.yml`,
 restoring its Qt and Conan caches; each lane has its own ccache key so
 instrumented objects cannot seed another lane, and only nightly runs save it.
+After its suite, the ASan lane runs the operation driver
+(`pj_app/tests/operation_driver_test.cpp`) on seeds that change every run,
+through `scripts/ci/operation_driver_seeds.sh`: the test binary with
+`test.sh`'s environment and a time budget per seed, since ctest's per-case
+timeout is shorter than a long sequence under ASan. A failing seed, or one
+whose run did not reach the driver's closing line, is reported with the
+`PJ_DRIVER_SEED` and `PJ_DRIVER_STEPS` values that replay it:
+`scripts/ci/operation_driver_seeds.sh asan <seed> 1 <steps>`.
 
 Modern host kernels can give sanitizer runtimes an incompatible address-space
 layout, causing startup aborts before any test runs. The sanitizer CI job
@@ -91,6 +104,55 @@ optional: GCC's runtimes symbolize internally, Clang's only through an external
 `race:` suppression can match one. The `msan` lane additionally builds its instrumented libc++ into a
 persistent volume, once per LLVM release: the build is stamped with the
 compiler's version and redone when that changes.
+
+## Local lanes without Clang: the GCC fallback
+
+`build.sh --sanitize asan|tsan` compiles with Clang when `clang++` on `PATH` is at
+least `PJ_SANITIZER_CLANG_VERSION` (the pinned major, default 22). Otherwise it
+compiles with the host GCC when `gcc` and `g++` are at least `SANITIZER_GCC_MIN`
+(15, the oldest verified), prints one line naming GCC and why Clang was passed
+over (`PJ_DRY_RUN=1` shows it too), and refuses anything older with the reason.
+`msan` always needs Clang. Apart from the compiler the lane is the Clang lane: the
+same Conan install and CMake configure, the same `build/asan` and `build/tsan`
+trees, ccache, and `test.sh --sanitize`. A tree changes compiler when a suitable
+`clang++` appears on or leaves `PATH`; CMake then resets the cache and the tree
+rebuilds from scratch.
+
+```bash
+./build.sh --sanitize asan
+./test.sh --sanitize asan -j4 -R '^pj_datastore_tests\.'
+./build.sh --sanitize tsan              # builds, then runs the whole suite
+./test.sh --sanitize tsan -j4 -R 'engine_concurrency|engine_thread_safety'
+```
+
+GCC 15's TSan runtime intercepts `pthread_cond_clockwait`, so the GCC 11 false
+double lock above does not occur. GCC links its own shared `libasan`/`libtsan`,
+which is what `PjSanitizers.cmake` asks Clang for with `-shared-libsan`. Limits:
+
+- **No `msan`**: MemorySanitizer exists only in Clang.
+- **PJ4 and the SDK only.** Plugins built by the container's Clang cannot load
+  into a GCC-instrumented process; plugin coverage stays with
+  `build_in_docker.sh`.
+- **Suppression names.** GCC's runtime symbolizes with its built-in symbolizer,
+  which prints an inlined frame by its short name (`impl`, `runFunctor`), so the
+  per-site `race:` entries in `tsan.supp`, written against Clang's qualified
+  `QCallableObject<…>` frames, never match. CMake records the compiler as
+  `PJ_TSAN_COMPILER_ID` in the tree's cache, and for a GNU tree `test.sh` appends
+  [`tsan-gcc.supp`](../cmake/sanitizers/tsan-gcc.supp), the GCC twins of those
+  entries, writing the joined file to `build/tsan/tsan-gcc-combined.supp` (TSan
+  reads one suppressions file). Clang trees and CI never read it. A hand-written
+  `TSAN_OPTIONS` on a GCC tree replaces that default and must name the joined
+  file itself. A report from a queued call's destruction (`~QCallableObject`,
+  `impl`, then the lambda's destructor) names its site only by file and line, so
+  no twin matches it and GCC reports it: check it against the site's entry in
+  `tsan.supp`, or rerun the case on the Clang lane, before treating it as a new
+  race.
+- **Uninstrumented-library noise.** A TSan report whose stack has no PJ4 frame,
+  such as one in `dbus_connection_get_is_connected` inside `libdbus`, comes from
+  uninstrumented libraries and is not a PJ4 race. Its usual cause is a session's
+  `QT_IM_MODULES=…;ibus` loading Qt's D-Bus input plugin, which `test.sh` clears.
+  Run a Qt binary by hand under TSan with `setarch -R` and without
+  `QT_IM_MODULES`, as `test.sh` does.
 
 ## Ordinary build (`none`)
 
@@ -160,6 +222,12 @@ instrumented with `-fsanitize=thread`, in a separate `build/tsan` tree. `--tsan`
 is a deprecated alias. The lane covers everything rather than a list of threaded
 targets: a hand-maintained list stops covering new threaded code silently.
 
+The suite runs through `test.sh` with `CTEST_PARALLEL_LEVEL` test processes at a
+time (default 4; ctest still honours `RUN_SERIAL` and `RESOURCE_LOCK`). Parallel
+runs carry timing failures a serial run does not: rerun a failure alone before
+reading it as a race. The nightly CI lane runs serially. The numbers behind the
+default are under Evidence.
+
 The lane also runs through the container, where it exercises the plugins and the
 SDK as well:
 
@@ -203,8 +271,11 @@ about it instead of suppressing: `FileLoader` and `EnginePool` use
 `PJ::tsan::release/acquire` (`pj_runtime/TsanAnnotations.h`) to pair the two sides
 (a worker's last access with the `QThread::wait()` return; a task's submission
 with its start on a `QThreadPool` thread), compiled only under TSan.
-`StreamingSourceManager`'s worker posts to the GUI thread through
-`PJ::tsan::invokeQueued`, which gives each queued call a token of its own: one
+A post from a worker or plugin thread to the GUI thread goes through `PJ::tsan::invokeQueued`, or
+`PJ::tsan::invokeAuto` where a call already on the GUI thread runs at once (`StreamingSourceManager`, `FileLoader`,
+`ToolboxRuntimeHost`, `HeadlessDescriptorProviderSession`, the source-capture wiring, `SessionManager`'s
+complete-read barrier, the Scene2D frame worker's repaint request): a plain `QMetaObject::invokeMethod` there is reported as a race on the call's functor,
+allocated by the poster and freed by the GUI thread. Each queued call gets a token of its own: one
 token shared by every post would let a call that runs late inherit what the
 worker wrote after posting it, and hide a real race with those writes.
 `tsan_invoke_queued_selftest` (registered like `sanitizer_race_selftest` below,
@@ -236,17 +307,17 @@ Two limits of those library entries matter:
   instrumented Qt: the suite then fails 391 tests, with 385 of its 390 reports
   inside `libQt6Core`.
 
-The build script's test invocation sets `halt_on_error=1` (stop at the first
-race), `history_size=4` (retain more access history for the report) and the
-suppression file. `test.sh` applies the same defaults for the `tsan` lane, so
-rerunning a subset needs only a filter:
+The lane's test run goes through `test.sh`, which sets `halt_on_error=1` (stop
+at the first race), `history_size=4` (retain more access history for the report)
+and the suppression file, so rerunning a subset needs only a filter:
 
 ```bash
 ./test.sh --sanitize tsan --timeout 120 -R '^pj_datastore_tests\.'
 ```
 
 Setting `TSAN_OPTIONS` yourself replaces those defaults wholesale, suppression
-file included — pass the full string when you do.
+file included — pass the full string when you do. (In `build.sh`, caller
+`MSAN_OPTIONS` are appended after the script's defaults.)
 
 The separately registered `sanitizer_race_selftest` deliberately races. CTest
 passes it only when the output carries a `ThreadSanitizer: data race` report
@@ -270,7 +341,8 @@ packaging/appimage/build_in_docker.sh --sanitize msan
 ```
 
 Covers the **Qt-free `pj_datastore` closure only**, and that is a hard limit
-rather than a starting point.
+rather than a starting point. Unlike `asan` and `tsan`, `./test.sh` does not accept
+`--sanitize msan`: `./build.sh --sanitize msan` runs the MSan tests directly.
 
 MSan reports reads of memory it never observed being **written**. Uninstrumented
 code that writes a buffer leaves the shadow poisoned, so the report fires later
@@ -303,50 +375,22 @@ then passes vacuously.
 
 ## Runtime environment and suppressions
 
-For either `asan` or `tsan`, `test.sh` supplies these defaults **only when the
-variable is unset**. Caller values, including an explicitly empty value, are
-preserved. These defaults are defined in `test.sh`; CI invokes the script
-instead of duplicating them. The `none` lane adds no sanitizer defaults and
-does not clear an inherited environment.
+For either `asan` or `tsan`, `test.sh` supplies sanitizer environment defaults **only when the
+variable is unset**. Caller values, including an explicitly empty value, are preserved. These
+defaults are defined in `test.sh`; CI invokes the script instead of duplicating them. The `none`
+lane adds no sanitizer defaults and does not clear an inherited environment.
 
-| Variable | Default | Reason |
-| --- | --- | --- |
-| `ASAN_OPTIONS` | `abort_on_error=1:print_stacktrace=1:detect_leaks=1` | Fail on memory errors, request traces and enable leak checking. No `suppressions=` here: ASan parses that file with its own grammar and aborts on `leak:` entries. |
-| `LSAN_OPTIONS` | `suppressions=<absolute path to cmake/sanitizers/lsan.supp>` | Point LeakSanitizer, the only runtime that reads `leak:` entries, at the reviewed file. |
-| `UBSAN_OPTIONS` | `print_stacktrace=1` | Show where the unrecoverable undefined behavior occurred. |
-| `PYTHONMALLOC` | `malloc` | Bypass CPython's obmalloc pools so ASan can observe individual allocations instead of a whole pool as one block. |
-
-The ASan/LSan/UBSan variables are also exported for `--sanitize tsan`, but
-they do not enable those sanitizers in a TSan binary. TSan uses its own
-`TSAN_OPTIONS` as described above.
+The authoritative runtime-environment table (`ASAN_OPTIONS`, `LSAN_OPTIONS`, `UBSAN_OPTIONS`,
+`TSAN_OPTIONS`, `PYTHONMALLOC`), suppression policy, and reviewed entry list for
+[`lsan.supp`](../cmake/sanitizers/lsan.supp) live in
+[`cmake/sanitizers/README.md`](../cmake/sanitizers/README.md) (kept in one place so the list
+cannot drift).
 
 For all selectors, `test.sh` sets `QT_QPA_PLATFORM=offscreen` to avoid visible
 test windows, clears `QT_IM_MODULE` and `QT_IM_MODULES` to avoid an incompatible system input
 plugin, and points `QT_PLUGIN_PATH` at the checkout's pinned Qt plugins.
 An explicit `--test-dir DIR` overrides the selected directory, with a warning
 if the paths differ; the runtime defaults still follow `--sanitize`.
-
-The authoritative policy is in
-[`cmake/sanitizers/README.md`](../cmake/sanitizers/README.md), with the shared
-file at [`lsan.supp`](../cmake/sanitizers/lsan.supp). Its three entries cover the
-deliberately retained CPython interpreter and released-GIL guards (a documented
-lifetime decision matched by function, not a blanket Python suppression), the
-`QOpenGLContext` Qt's `QOpenGLWidget` drops when a context cannot be created
-on the offscreen platform (matched on the context's constructor, with no PJ4
-frame in the stack), and the per-thread `QSettings` that `appSettings()` keeps
-for its thread's lifetime by design (matched on `appSettings`).
-
-Add a suppression only after an observed, symbolized leak report supports a
-narrow match. Every pattern must have an immediately preceding comment with
-its reason and exactly one category: `ours-by-design` for an intentional PJ4
-lifetime, or `third-party` identifying the dependency and its lifetime issue.
-Do not suppress fixable bugs, speculate about leaks, or add blanket Python/Qt
-matches. Entries must be compatible with every runtime reading the shared
-file and revisited when the relevant lifetime changes.
-
-There are **no UBSan suppressions**: `-fno-sanitize-recover=all` makes the
-handlers unrecoverable, so a runtime suppression file would promise an escape
-hatch that does not work. Fix the undefined behavior.
 
 ## Instrumented AppImages
 
@@ -413,3 +457,27 @@ instrument it anyway.
 **MemorySanitizer covers the Qt-free `pj_datastore` closure only** (see its
 section above). The rest of the app would need an instrumented Qt, CPython and
 dependency closure, which this single-image design does not build.
+
+## Evidence
+
+GCC fallback, measured 2026-12-08 with GCC 15.2 (Ubuntu 15.2.0-16ubuntu1) on a
+ten-core slice (`taskset -c 0-9`) of a desktop shared with other build jobs, under
+`host-job`'s 14 GB scope. Re-measure when the suite, the GCC major or the core
+count changes.
+
+- **Symbol names.** Full debug info (`-g2`) does not give GCC's inlined frames
+  qualified names, and neither does `external_symbolizer_path` pointing at
+  `llvm-symbolizer-21`: the runtime keeps its built-in symbolizer. Hence
+  `tsan-gcc.supp`.
+- **Parallel suite** (7415 cases): serial 1537 s; `-j4` 444 s and 440 s at a
+  2.5 GB peak for the whole run (a third run through `build.sh`: 422 s, 2.7 GB); `-j8` 398 s and 392 s at 3.5 GB. Eight jobs fit
+  but gain about a tenth on ten cores, and one `-j8` run had two extra timing
+  failures, hence 4.
+- **Parallel-only failures.** `PythonSandbox.SmallObjectsAreStoppedAtTwiceTheCap`
+  timed out in its scope in four of five parallel runs and in no serial run. One
+  `-j8` run also failed `extension_manager_test` (its 30 s waits) and
+  `sanitizer_race_selftest`, which misses its race in about 1 of 30 runs under
+  GCC TSan (7 of 200 direct runs).
+- **ccache.** Removing `build/asan` and rebuilding took 72 s with 1355 of 1356
+  compiles served from the cache (`base_dir` set, `hash_dir=false`); the first
+  build of the lane took 39 minutes.

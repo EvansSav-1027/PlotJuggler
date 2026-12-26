@@ -290,7 +290,7 @@ std::vector<uint8_t> canonicalEdgePayload(
 // A source folded into the anchor with a non-zero raw shift (the Source-Timeline arrangement case) has its TF moved in
 // time like its scalar samples and object-entry timestamps. The merge shifts the entry timestamp and records the slide
 // in the entry's payload_stamp_shift, which ingest adds to the serialized per-transform stamp. Drives the post-merge
-// rebuild of MainWindow's datasetsMerged handler: invalidate the consumed source, invalidate the anchor, bulk re-ingest
+// rebuild AppSession::mergeDatasets runs: invalidate the consumed source, invalidate the anchor, bulk re-ingest
 // the anchor. A TF lookup strictly before an edge's first sample returns nothing, so the EXPECT_FALSE shows the edge
 // moved.
 TEST(TransformService, MergeShiftMovesCanonicalTfInTime) {
@@ -520,6 +520,24 @@ TEST(TransformService, ActiveTapMakesIncrementalDrainAZeroResolveNoOp) {
   service.ingestFrameTransformsForDataset(/*dataset_id=*/1);
   EXPECT_EQ(fetch_calls, 2) << "the explicit rebuild must classify and ingest the entry skipped by per-tick ingest";
   EXPECT_TRUE(resolves(*service.transformBuffer(1), "f0", "f1", 100));
+}
+
+TEST(TransformService, ActiveTapStillDrainsTopicsWithoutAParserBinding) {
+  PJ::SessionManager session;
+  PJ::ObjectStore& store = session.objectStore();
+  const auto parser_backed = registerMockTfTopic(session, /*dataset_id=*/1, "/tf");
+  const auto direct = registerCanonicalTfTopic(store, /*dataset_id=*/1, "/toolbox/tf");
+  ASSERT_TRUE(store.pushOwned(parser_backed, 100, edgePayload(/*parent=*/0, /*child=*/1)).has_value());
+  ASSERT_TRUE(store.pushOwned(direct, 200, canonicalEdgePayload("m0", "m1", 200)).has_value());
+
+  TransformService service(session);
+  service.activateIngestTap();
+  EXPECT_TRUE(service.ingestNewTransforms(/*dataset_id=*/1));
+  EXPECT_TRUE(resolves(*service.transformBuffer(1), "m0", "m1", 200)) << "an object pushed straight into the store";
+  EXPECT_FALSE(resolves(*service.transformBuffer(1), "f0", "f1", 100)) << "a parser-backed topic is the tap's";
+
+  ASSERT_TRUE(store.pushOwned(direct, 300, canonicalEdgePayload("m0", "m1", 300)).has_value());
+  EXPECT_TRUE(service.ingestNewTransforms(/*dataset_id=*/1)) << "later entries follow the cursor";
 }
 
 TEST(TransformService, ExplicitRebuildWithTapActiveMatchesTapBuiltBuffer) {
@@ -1441,6 +1459,100 @@ TEST(TransformServiceSnapshot, SnapshotReadsNeedNoLockWhileTheTapWrites) {
   EXPECT_GE(reads.load(), 2) << "the reads must overlap the writes";
   EXPECT_FALSE(changed.load());
   EXPECT_EQ(snapshotX(*service.snapshot(1), 5000), 5001.0);
+}
+
+// An invalidation while a worker tap is mid-decode discards that pre-clear tap's edges instead of writing them into
+// the freshly cleared buffer, while subsequent post-clear taps still land.
+TEST(TransformService, InvalidateDatasetDiscardsInFlightPreClearTap) {
+  static std::atomic<bool> block_next{false};
+  static std::atomic<bool> parse_entered{false};
+  static std::atomic<bool> release_parse{false};
+  block_next.store(true);
+  parse_entered.store(false);
+  release_parse.store(false);
+
+  class BlockingTfParser : public PJ::MessageParserPluginBase {
+   public:
+    BlockingTfParser() {
+      registerSchemaHandler(
+          kTfSchema, PJ::sdk::SchemaHandler{
+                         .object_type = PJ::sdk::BuiltinObjectType::kFrameTransforms,
+                         .parse_scalars = {},
+                         .parse_object = [](PJ::Timestamp ts,
+                                            PJ::sdk::PayloadView payload) -> PJ::Expected<PJ::sdk::ObjectRecord> {
+                           if (block_next.exchange(false)) {
+                             parse_entered.store(true);
+                             while (!release_parse.load()) {
+                               std::this_thread::yield();
+                             }
+                           }
+                           return PJ::sdk::ObjectRecord{.ts = ts, .object = decodeFrameTransforms(ts, payload)};
+                         },
+                     });
+    }
+  };
+
+  PJ::SessionManager session;
+  const auto topic = registerTopic(session.objectStore(), /*dataset_id=*/1, "/tf");
+  session.registerObjectTopicParser(
+      topic, makeBoundHandle(kTfSchema, []() noexcept -> void* { return new BlockingTfParser(); }));
+
+  TransformService service(session);
+  service.activateIngestTap();
+  const auto buffer = service.transformBuffer(1);
+
+  std::thread worker([&]() { invokeTfTap(session, topic, 1, 100, edgePayload(/*parent=*/0, /*child=*/1)); });
+
+  while (!parse_entered.load()) {
+    std::this_thread::yield();
+  }
+  service.invalidateDataset(1);
+  release_parse.store(true);
+  worker.join();
+
+  EXPECT_TRUE(buffer->getAllFrames().empty()) << "in-flight pre-clear tap must not repopulate the cleared buffer";
+
+  invokeTfTap(session, topic, 1, 200, edgePayload(/*parent=*/0, /*child=*/2));
+  EXPECT_TRUE(resolves(*buffer, "f0", "f2", 200)) << "post-clear taps must still land in the cleared buffer";
+  EXPECT_FALSE(resolves(*buffer, "f0", "f1", 100));
+}
+
+TEST(TransformServiceTest, StaticTransformSentinelResolvesBeforeEntryTimeAndIgnoresStampShift) {
+  PJ::SessionManager session;
+  PJ::ObjectStore& store = session.objectStore();
+  const auto source_topic =
+      store.registerTopic(PJ::ObjectTopicDescriptor{2, "/tf_static", std::string(kCanonicalTfMetadata)});
+  ASSERT_TRUE(source_topic.has_value());
+
+  PJ::sdk::FrameTransforms ft;
+  PJ::sdk::FrameTransform t;
+  t.timestamp_ns = pj::tf::kStaticTransformTimestamp;
+  t.parent_frame_id = "map";
+  t.child_frame_id = "sensor";
+  t.translation = {4.0, 5.0, 6.0};
+  t.rotation = {0.0, 0.0, 0.0, 1.0};
+  ft.transforms.push_back(t);
+
+  // Store timestamp is 1000 ns and merged into dataset 1 with +50'000 ns raw shift (payload_stamp_shift).
+  ASSERT_TRUE(store.pushOwned(*source_topic, 1000, PJ::serializeFrameTransforms(ft)).has_value());
+  ASSERT_TRUE(store.mergeDatasets(/*anchor_id=*/1, {PJ::DatasetMergeSource{.dataset_id = 2, .raw_shift_ns = 50'000}})
+                  .has_value());
+
+  TransformService service(session);
+  service.ingestFrameTransformsForDataset(1);
+
+  const auto buffer = service.transformBuffer(1);
+  ASSERT_NE(buffer, nullptr);
+  for (const pj::tf::Clock clock : {pj::tf::Clock::kHeader, pj::tf::Clock::kEntry}) {
+    for (const PJ::Timestamp query : {-500LL, 0LL, 500LL, 1000LL, 100'000LL}) {
+      const auto resolved =
+          buffer->tryLookupTransform("map", "sensor", pj::tf::TimePoint(pj::tf::Duration(query)), clock);
+      ASSERT_TRUE(resolved.has_value()) << "query=" << query;
+      EXPECT_DOUBLE_EQ(resolved->t.x, 4.0);
+      EXPECT_DOUBLE_EQ(resolved->t.y, 5.0);
+      EXPECT_DOUBLE_EQ(resolved->t.z, 6.0);
+    }
+  }
 }
 
 }  // namespace

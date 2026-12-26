@@ -205,6 +205,10 @@ class DataSourceRuntimeHost {
   // this source lossy. Any thread; meaningful once ingest has stopped.
   [[nodiscard]] std::string stopFailure() const;
 
+  [[nodiscard]] DatasetId datasetId() const {
+    return dataset_id_;
+  }
+
   // stopFailure(), else the last callback failure (possibly recovered from). Only after ingest stopped: last_error_ is
   // written unsynchronized on the stream thread.
   [[nodiscard]] std::string lastError() const;
@@ -229,12 +233,13 @@ class DataSourceRuntimeHost {
     return ingest_tap_failures_.load();
   }
 
-  // Applies to every bound object topic on the active store (the primary live, the secondary paused), so a pause
-  // bounds the paused tail and leaves the frozen primary alone.
+  // Applies to every bound object topic on the primary and, while paused, on the secondary: the paused tail stays
+  // bounded, the frozen primary evicts nothing until the resume's flush, and that flush applies the current budget.
   void setObjectRetentionBudget(int64_t time_window_ns, size_t max_memory_bytes);
 
-  // Atomically retargets every object write host (source and bindings) on pause/resume. Bound ids stay valid: every
-  // registerTopic is mirrored at registration.
+  // Atomically retargets every object write host (source and bindings) on pause/resume. A parser binding's ids stay
+  // valid: its topic is registered on both stores. So are the source object write host's: it registers on the primary
+  // and mirrors into the secondary under the same id (DatastoreSourceObjectWriteHost::setSecondaryStore).
   void setObjectStoreTarget(ObjectStore* target);
 
   void setDataEngineTarget(DataEngine* target);
@@ -331,7 +336,7 @@ class DataSourceRuntimeHost {
     ParserBinding& operator=(ParserBinding&&) noexcept;
   };
 
-  // nullopt on a first bind or a retype. Worker thread, as the push path: parser_bindings_ is unsynchronized.
+  // nullopt on a first bind or a retype. Push thread only: it reads parser_bindings_ without bindings_mu_.
   [[nodiscard]] std::optional<uint32_t> findReusableBinding(
       std::string_view topic_name, const ParserBinding::Signature& signature) const;
 
@@ -403,6 +408,14 @@ class DataSourceRuntimeHost {
   std::string last_reported_problem_;
   std::atomic<bool> stop_requested_{false};
   uint32_t next_binding_id_ = 1;
+  // parser_bindings_ grows only on the push thread, inside a plugin's ensure_parser_binding, and only under
+  // bindings_mu_. Every walk takes bindings_mu_ (the GUI thread on every ingest tick and pause toggle; the flushes,
+  // which a stream worker runs while a push-model plugin binds on a thread of its own), or an insert's rehash runs
+  // under the walk. The push thread's lookups go without the lock: it is the only writer.
+  // A target swap stores its target before its walk, and a new binding reads the targets again under the lock before
+  // it joins: a store after the walk would leave a binding minted in between on the old target.
+  // Taken before a store's or an engine's lock, never while holding one.
+  std::mutex bindings_mu_;
   std::unordered_map<uint32_t, ParserBinding> parser_bindings_;
   // First decoder provider per object topic. A retype picking another provider stays scalar-only, so old lazy entries
   // are never re-decoded by another implementation.

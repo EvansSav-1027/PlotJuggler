@@ -49,6 +49,8 @@ elif [[ "$(realpath -m -- "$TEST_DIR")" != "$(realpath -m -- "$BUILD_DIR")" ]]; 
   printf 'Warning: sanitizer lane "%s" selects "%s", but --test-dir "%s" wins; runtime options follow lane "%s".\n' \
     "$PJ_SANITIZE" "$BUILD_DIR" "$TEST_DIR" "$PJ_SANITIZE" >&2
 fi
+# Absolute, because paths derived from it go into TSAN_OPTIONS, read from each test's own directory.
+TEST_DIR="$(realpath -m -- "$TEST_DIR")"
 
 if [[ "$PJ_SANITIZE" != none ]]; then
   SUPPRESSION_FILE="${SCRIPT_DIR}/cmake/sanitizers/lsan.supp"
@@ -62,7 +64,17 @@ if [[ "$PJ_SANITIZE" != none ]]; then
   # Prebuilt Qt/GLib/FFmpeg are uninstrumented, so TSan cannot see their
   # lock-free ordering and reports races they do not have; without these the
   # PJ4 suite emits hundreds of reports, almost none in code we compile.
-  export TSAN_OPTIONS="${TSAN_OPTIONS-halt_on_error=1 history_size=4 suppressions=${SCRIPT_DIR}/cmake/sanitizers/tsan.supp}"
+  # A GCC-built tree also needs tsan-gcc.supp (GCC's runtime names inlined frames
+  # differently). TSan reads one suppressions file, so the two are joined in the tree.
+  # Written under a private name and renamed, so a concurrent run never reads half a file.
+  TSAN_SUPPRESSIONS="${SCRIPT_DIR}/cmake/sanitizers/tsan.supp"
+  if [[ "$PJ_SANITIZE" == tsan ]] && grep -qx 'PJ_TSAN_COMPILER_ID:INTERNAL=GNU' "$TEST_DIR/CMakeCache.txt" 2>/dev/null; then
+    combined="$TEST_DIR/tsan-gcc-combined.supp"
+    cat "$TSAN_SUPPRESSIONS" "${SCRIPT_DIR}/cmake/sanitizers/tsan-gcc.supp" > "$combined.$$"
+    mv -f "$combined.$$" "$combined"
+    TSAN_SUPPRESSIONS="$combined"
+  fi
+  export TSAN_OPTIONS="${TSAN_OPTIONS-halt_on_error=1 history_size=4 suppressions=${TSAN_SUPPRESSIONS}}"
   # CPython's obmalloc pools hide individual allocations from ASan.
   export PYTHONMALLOC="${PYTHONMALLOC-malloc}"
 fi
@@ -86,7 +98,14 @@ export QT_IM_MODULE=""
 # Qt 6 also reads the plural list (a Wayland session sets "wayland;ibus"): its ibus entry would load
 # a D-Bus input plugin into every test process, whose unsynchronized libdbus state floods TSan.
 unset QT_IM_MODULES
-export QT_PLUGIN_PATH="${SCRIPT_DIR}/.qt/${PJ_QT_VERSION}/gcc_64/plugins"
+QT_KIT=gcc_64
+if [[ "$(uname -s)" == "Linux" ]]; then
+  case "$(uname -m)" in
+    x86_64) QT_KIT=gcc_64 ;;
+    aarch64|arm64) QT_KIT=gcc_arm64 ;;
+  esac
+fi
+export QT_PLUGIN_PATH="${SCRIPT_DIR}/.qt/${PJ_QT_VERSION}/${QT_KIT}/plugins"
 
 # GCC's ThreadSanitizer aborts with "unexpected memory mapping" before running any
 # test when the kernel's mmap randomisation is wider than its fixed shadow ranges

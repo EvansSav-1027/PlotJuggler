@@ -67,8 +67,8 @@ if(NOT plotjuggler_sdk_FOUND)
   # consumed as-is, so only this plugin's own code is built with -Werror.
   set(PJ_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
   FetchContent_Declare(plotjuggler_sdk
-    URL https://github.com/PlotJuggler/plotjuggler_sdk/archive/refs/tags/v1.1.0.tar.gz
-    URL_HASH SHA256=9f8a81a5cc4124e19bc8358baf94a8eb56385848a915fc37f165e2fd2bb8eecf)
+    URL https://github.com/PlotJuggler/plotjuggler_sdk/archive/refs/tags/v1.2.0.tar.gz
+    URL_HASH SHA256=a1b8cf3891ad876dce8a8af6d59127c8f3299fde52c3811af00ccc51176e60e9)
   FetchContent_MakeAvailable(plotjuggler_sdk)
 endif()
 

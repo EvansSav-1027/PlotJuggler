@@ -18,6 +18,7 @@
 #include <QFileInfo>
 #include <QHash>
 #include <QList>
+#include <QPushButton>
 #include <QSet>
 #include <QSettings>
 #include <QSignalSpy>
@@ -28,6 +29,7 @@
 #include <QUrl>
 #include <QWidget>
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -38,20 +40,33 @@
 #include "MainWindow.h"
 #include "SourceTimelineController.h"
 #include "StreamingSourceManager.h"
+#include "dataset_test_helpers.h"
+#include "pj_base/buffer_anchor.hpp"
+#include "pj_base/builtin/builtin_object_codec.hpp"
+#include "pj_base/builtin/frame_transforms.hpp"
+#include "pj_base/sdk/object_topic_metadata.hpp"
 #include "pj_datastore/engine.hpp"
 #include "pj_datastore/reader.hpp"
-#include "pj_marketplace/qt_diagnostic_bridge.hpp"
 #include "pj_plotting/PlotWidget.h"
 #include "pj_runtime/AppSession.h"
 #include "pj_runtime/CatalogModel.h"
+#include "pj_runtime/DataProcessorService.h"
 #include "pj_runtime/PlaybackEngine.h"
+#include "pj_runtime/QtDiagnosticBridge.h"
 #include "pj_runtime/SessionManager.h"
 #include "pj_runtime/Time.h"
+#include "pj_runtime/TopicDemandTracker.h"
+#include "pj_runtime/TransformService.h"
+#include "pj_tf/tf_buffer.h"
 #include "pj_widgets/IntScrubber.h"
+#include "pj_widgets/RealSlider.h"
 #include "support/loader_test_support.h"
 #include "support/modal_answerer.h"
 #include "support/preset_test_support.h"
+#include "support/remove_all.h"
+#include "support/restart_check.h"
 #include "support/route_server.h"
+#include "ui/CurveListPanel.h"
 
 #ifndef PJ_MOCK_FILE_SOURCE_PLUGIN_PATH
 #error "PJ_MOCK_FILE_SOURCE_PLUGIN_PATH must be defined"
@@ -551,6 +566,183 @@ TEST_F(StreamingPresetTest, RemovingADatasetDropsThePausedRowsOfItsEndedStream) 
   EXPECT_TRUE(merged.has_value()) << merged.error();
 }
 
+// Stopping a paused stream drops its paused rows on every path: a stop the host requests without waiting (an agent's
+// job_kill) ends like stop_stream's joined stop: its end empties the paused buffer of it. Only a stream that ends by
+// itself leaves its paused rows for the resume.
+TEST_F(StreamingPresetTest, ARequestedStopOfAPausedStreamDropsItsPausedRows) {
+  ASSERT_EQ(
+      loadPreset(
+          u"live"_s, streamLayout(
+                         {{u"plot1"_s, streamCurve(u"robot/data"_s, u"robot"_s)}},
+                         {{u"robot"_s, uR"({"topic":"robot/data"})"_s}})),
+      u"ok"_s);
+  PJ::StreamingSourceManager& streams = PresetTestPeer::streams(*window_);
+  const PJ::DatasetId dataset = streamSessions().value(u"robot"_s);
+  ASSERT_NE(dataset, 0U);
+
+  streams.onPauseToggled(true);
+  PJ::DataEngine& paused = streams.secondaryEngineForTests();
+  ASSERT_TRUE(pumpUntil([&] { return datasetRowCount(paused, dataset) > 0; }));
+  // TF the stream delivered during the pause, through the ingest tap as its push thread would (desktop builds with
+  // Scene3D own a TransformService).
+  PJ::TransformService* const transforms = sessionManager().transformService();
+  if (transforms != nullptr) {
+    const auto metadata =
+        PJ::sdk::ObjectTopicMetadataBuilder().builtinObjectType(PJ::sdk::BuiltinObjectType::kFrameTransforms).build();
+    ASSERT_TRUE(metadata.has_value());
+    const auto tf_topic = sessionManager().objectStore().registerTopic(
+        {.dataset_id = dataset, .topic_name = "/tf", .metadata_json = *metadata});
+    ASSERT_TRUE(tf_topic.has_value()) << tf_topic.error();
+    PJ::sdk::FrameTransforms message;
+    message.transforms.push_back(
+        {.timestamp_ns = 100, .parent_frame_id = "world", .child_frame_id = "base", .translation = {}, .rotation = {}});
+    auto bytes = PJ::serializeBuiltinObject(PJ::sdk::BuiltinObject(message));
+    ASSERT_TRUE(bytes.has_value()) << bytes.error();
+    ASSERT_TRUE(
+        sessionManager().ingestTaps().invoke(
+            PJ::sdk::BuiltinObjectType::kFrameTransforms, *tf_topic, dataset, 100,
+            PJ::sdk::makePayloadView(std::move(*bytes))));
+  }
+  QSignalSpy stopped(&streams, &PJ::StreamingSourceManager::streamStopped);
+  ASSERT_TRUE(streams.requestStopDataset(dataset, u"stopped by the test"_s));
+  ASSERT_TRUE(pumpUntil([&] { return !stopped.isEmpty(); }));
+  EXPECT_EQ(datasetRowCount(paused, dataset), 0U) << "a stopped paused stream kept its paused rows";
+  if (transforms != nullptr) {
+    streams.onPauseToggled(false);
+    EXPECT_FALSE(transforms->transformBuffer(dataset)
+                     ->tryLookupTransform(
+                         "world", "base", pj::tf::TimePoint{std::chrono::nanoseconds(100)}, pj::tf::Clock::kHeader)
+                     .has_value())
+        << "a stopped paused stream's TF came back at the resume";
+  }
+}
+
+// A stream that ends while streaming is paused leaves its paused rows and no session. The resume merges them with the
+// catch-up a running stream's rows get, announced as the stream's last live tick would have been: the announcement
+// names its topics, so its plots redraw, and is live, so follow-live consumers (the TF drain among them) take the rows
+// in. With no stream left running, the timeline then covers the merged rows.
+TEST_F(StreamingPresetTest, ResumeAnnouncesTheRowsOfAStreamThatEndedWhilePaused) {
+  const QString end_file = probe_dir_.filePath(u"end"_s);
+  ASSERT_EQ(
+      loadPreset(
+          u"live"_s, streamLayout(
+                         {{u"plot1"_s, streamCurve(u"robot/data"_s, u"robot"_s)}},
+                         {{u"robot"_s, uR"({"topic":"robot/data","end_file":"%1"})"_s.arg(end_file)}})),
+      u"ok"_s);
+  PJ::StreamingSourceManager& streams = PresetTestPeer::streams(*window_);
+  const PJ::DatasetId dataset = streamSessions().value(u"robot"_s);
+  ASSERT_NE(dataset, 0U);
+
+  streams.onPauseToggled(true);
+  PJ::DataEngine& paused = streams.secondaryEngineForTests();
+  ASSERT_TRUE(pumpUntil([&] { return datasetRowCount(paused, dataset) > 0; }));
+  QSignalSpy stopped(&streams, &PJ::StreamingSourceManager::streamStopped);
+  {
+    QFile end(end_file);
+    ASSERT_TRUE(end.open(QIODevice::WriteOnly));
+  }
+  ASSERT_TRUE(pumpUntil([&] { return !stopped.isEmpty(); }));
+  QApplication::processEvents();  // an ingest tick queued before the end runs while still paused
+  const std::vector<PJ::TopicId> topics = sessionManager().dataEngine().listTopics(dataset);
+  ASSERT_FALSE(topics.empty());
+  std::vector<std::pair<QVector<PJ::TopicId>, bool>> announcements;
+  QObject receiver;  // after `announcements`: destroyed first, so no emission reaches a dead vector
+  QObject::connect(
+      &sessionManager(), &PJ::SessionManager::samplesIngested, &receiver,
+      [&announcements](const QVector<PJ::TopicId>& ids, bool live) { announcements.emplace_back(ids, live); });
+
+  streams.onPauseToggled(false);
+  EXPECT_EQ(datasetRowCount(paused, dataset), 0U) << "the paused rows did not merge";
+  const auto names_every_topic = [&topics](const auto& announcement) {
+    return std::ranges::all_of(topics, [&](PJ::TopicId id) { return announcement.first.contains(id); });
+  };
+  const auto announced = std::ranges::find_if(announcements, names_every_topic);
+  ASSERT_NE(announced, announcements.end()) << "the resume did not announce the ended stream's merged rows";
+  EXPECT_TRUE(announced->second) << "announced as not live: follow-live consumers, the TF drain among them, skip it";
+  const auto merged_range = sessionManager().datasetDisplayRange(dataset);
+  ASSERT_TRUE(merged_range.has_value());
+  EXPECT_GE(PresetTestPeer::session(*window_).playbackEngine().rangeMax().value, merged_range->max.value)
+      << "the timeline stops short of the merged rows";
+}
+
+// The rows a stream adds at its end (a poll's sample before the poll fails, a sample the plugin writes as it stops)
+// land with the final flush, after the last ingest tick. They are announced too, or a plot, a filter and a marker rule
+// stop at the rows before them.
+class StreamEndAnnouncementTest : public StreamingPresetTest {
+ protected:
+  // Starts the stream with `config` and waits for its first rows; records, at each announcement naming one of its
+  // topics, the rows its dataset holds, and at streamStopped what was announced by then and what is stored. Read at
+  // streamStopped: a worker tick queued before the end can still run after it and announce the final rows late.
+  void startStream(const QString& config) {
+    ASSERT_EQ(
+        loadPreset(
+            u"live"_s, streamLayout({{u"plot1"_s, streamCurve(u"robot/data"_s, u"robot"_s)}}, {{u"robot"_s, config}})),
+        u"ok"_s);
+    dataset_ = streamSessions().value(u"robot"_s);
+    ASSERT_NE(dataset_, 0U);
+    ASSERT_TRUE(pumpUntil([&] { return storedRows() > 0; }));
+    QObject::connect(
+        &sessionManager(), &PJ::SessionManager::samplesIngested, &receiver_, [this](const QVector<PJ::TopicId>& ids) {
+          const std::vector<PJ::TopicId> topics = sessionManager().dataEngine().listTopics(dataset_);
+          if (std::ranges::any_of(topics, [&ids](PJ::TopicId id) { return ids.contains(id); })) {
+            announced_rows_ = storedRows();
+          }
+        });
+    QObject::connect(
+        &PresetTestPeer::streams(*window_), &PJ::StreamingSourceManager::streamStopped, &receiver_,
+        [this] { at_stop_ = {announced_rows_, storedRows()}; });
+  }
+
+  void TearDown() override {
+    QObject::disconnect(&sessionManager(), nullptr, &receiver_, nullptr);  // the window's teardown emits too
+    QObject::disconnect(&PresetTestPeer::streams(*window_), nullptr, &receiver_, nullptr);
+    StreamingPresetTest::TearDown();
+  }
+
+  [[nodiscard]] uint64_t storedRows() const {
+    return datasetRowCount(sessionManager().dataEngine(), dataset_);
+  }
+
+  QString endFile() const {
+    return probe_dir_.filePath(u"end"_s);
+  }
+
+  void createEndFile() const {
+    QFile end(endFile());
+    ASSERT_TRUE(end.open(QIODevice::WriteOnly));
+  }
+
+  PJ::DatasetId dataset_ = 0;
+  uint64_t announced_rows_ = 0;
+  std::optional<std::pair<uint64_t, uint64_t>> at_stop_;  // {announced, stored} when streamStopped fired
+  QObject receiver_;  // declared last: destroyed first, so no emission reaches a dead member
+};
+
+TEST_F(StreamEndAnnouncementTest, TheSampleOfAPollThatFailsIsAnnounced) {
+  startStream(uR"({"topic":"robot/data","error_file":"%1"})"_s.arg(endFile()));
+  pj_app_test::ModalAnswerer dismiss(10);  // "The stream failed"
+  dismiss.every(pj_app_test::messageBoxWithButton({u"OK"_s}), [](QWidget* box) {
+    (void)pj_app_test::clickMessageBoxButton(box, {u"OK"_s});
+  });
+  createEndFile();
+  ASSERT_TRUE(pumpUntil([&] { return at_stop_.has_value(); }));
+  EXPECT_EQ(at_stop_->first, at_stop_->second) << "the failing poll's sample is stored but not announced";
+}
+
+TEST_F(StreamEndAnnouncementTest, TheSampleAPluginWritesAsItsStreamEndsIsAnnounced) {
+  startStream(uR"({"topic":"robot/data","end_file":"%1","sample_on_stop":true})"_s.arg(endFile()));
+  createEndFile();
+  ASSERT_TRUE(pumpUntil([&] { return at_stop_.has_value(); }));
+  EXPECT_EQ(at_stop_->first, at_stop_->second) << "the sample written in stop() is stored but not announced";
+}
+
+TEST_F(StreamEndAnnouncementTest, TheSampleAPluginWritesAsItIsStoppedAndWaitedForIsAnnounced) {
+  startStream(uR"({"topic":"robot/data","sample_on_stop":true})"_s);
+  ASSERT_TRUE(PresetTestPeer::streams(*window_).stopDatasetAndWait(dataset_, u"stopped by the test"_s));
+  ASSERT_TRUE(at_stop_.has_value());
+  EXPECT_EQ(at_stop_->first, at_stop_->second) << "the sample written in stop() is stored but not announced";
+}
+
 namespace {
 
 // Starts the test stream `id` from a layout record, on `topic` and with `extra` added to its configuration.
@@ -566,6 +758,84 @@ PJ::DatasetId startStream(PJ::StreamingSourceManager& streams, const QString& id
 }
 
 }  // namespace
+
+// A stream that ends on its own while paused leaves its paused rows in the pause buffer, under its dataset's id, until
+// the resume merges them. Whatever removes that dataset drops them too: kept, the resume's merge finds no destination
+// for them and fails as a whole, for every stream. "Remove all" also releases the Pause button, as a restart would.
+class StreamingPauseBufferTest : public StreamingPresetTest {
+ protected:
+  [[nodiscard]] QPushButton* pauseButton() const {
+    return window_->findChild<QPushButton*>(u"buttonStreamingPause"_s);
+  }
+
+  // Starts the stream "robot", pauses with the Pause button, and ends the stream once it has paused rows.
+  void endAStreamWhilePaused() {
+    const QString end_file = probe_dir_.filePath(u"end"_s);
+    ASSERT_EQ(
+        loadPreset(
+            u"live"_s, streamLayout(
+                           {{u"plot1"_s, streamCurve(u"robot/data"_s, u"robot"_s)}},
+                           {{u"robot"_s, uR"({"topic":"robot/data","end_file":"%1"})"_s.arg(end_file)}})),
+        u"ok"_s);
+    PJ::StreamingSourceManager& streams = PresetTestPeer::streams(*window_);
+    ended_ = streamSessions().value(u"robot"_s);
+    ASSERT_NE(ended_, 0U);
+    ASSERT_NE(pauseButton(), nullptr);
+    pauseButton()->click();
+    ASSERT_TRUE(pauseButton()->isChecked());
+    PJ::DataEngine& paused = streams.secondaryEngineForTests();
+    ASSERT_TRUE(pumpUntil([&] { return datasetRowCount(paused, ended_) > 0; }));
+    QSignalSpy stopped(&streams, &PJ::StreamingSourceManager::streamStopped);
+    {
+      QFile end(end_file);
+      ASSERT_TRUE(end.open(QIODevice::WriteOnly));
+    }
+    ASSERT_TRUE(pumpUntil([&] { return !stopped.isEmpty(); }));
+  }
+
+  // Starts the stream "next" while not paused, pauses once it has data, and resumes once it has paused rows: they must
+  // merge.
+  void expectTheNextPauseResumes() {
+    ASSERT_FALSE(pauseButton()->isChecked()) << "streaming is still paused";
+    PJ::StreamingSourceManager& streams = PresetTestPeer::streams(*window_);
+    const PJ::DatasetId next = startStream(streams, u"next"_s);
+    ASSERT_NE(next, 0U);
+    PJ::DataEngine& primary = PresetTestPeer::session(*window_).sessionManager().dataEngine();
+    ASSERT_TRUE(pumpUntil([&] { return datasetRowCount(primary, next) > 0; }));
+    pauseButton()->click();
+    PJ::DataEngine& paused = streams.secondaryEngineForTests();
+    ASSERT_TRUE(pumpUntil([&] { return datasetRowCount(paused, next) > 0; }));
+    pauseButton()->click();
+    EXPECT_EQ(datasetRowCount(paused, next), 0U) << "the resume merged nothing";
+  }
+
+  PJ::DatasetId ended_ = 0;
+};
+
+TEST_F(StreamingPauseBufferTest, RemoveAllDatasetsDropsThePausedRowsOfAnEndedStream) {
+  ASSERT_NO_FATAL_FAILURE(endAStreamWhilePaused());
+  auto* panel = window_->findChild<PJ::CurveListPanel*>(u"curveListPanel"_s);
+  ASSERT_NE(panel, nullptr);
+
+  pj_app_test::removeAllFromTheMenu(*panel);
+  PJ::expectWhatARestartLeaves(*window_);
+  expectTheNextPauseResumes();
+}
+
+// The file starts before the stream, so it anchors the merge and the stream's dataset id goes.
+TEST_F(StreamingPauseBufferTest, AMergeThatConsumesAStreamEndedWhilePausedDropsItsPausedRows) {
+  ASSERT_NO_FATAL_FAILURE(endAStreamWhilePaused());
+  PJ::AppSession& app = PresetTestPeer::session(*window_);
+  const PJ::DatasetId file = pj_test::createDataset(app, "early.csv");
+  ASSERT_NE(file, 0U);
+  ASSERT_NE(pj_test::addScalarTopic(app, file, "/speed"), 0U);
+
+  ASSERT_EQ(app.mergeDatasets({file, ended_}), file);
+  const std::vector<PJ::DatasetId> paused = PresetTestPeer::streams(*window_).secondaryEngineForTests().listDatasets();
+  EXPECT_EQ(std::ranges::find(paused, ended_), paused.end()) << "the merged stream's paused rows outlived its dataset";
+  pauseButton()->click();
+  expectTheNextPauseResumes();
+}
 
 // The newest stream is the one followed live. When it stops while an older one still runs,
 // the older one is followed: playback keeps playing and the cursor jumps to its tip.
@@ -646,6 +916,105 @@ TEST_F(StreamingPresetTest, StoppingTheFollowedStreamSkipsAStreamWithNoData) {
   EXPECT_EQ(PresetTestPeer::followedStream(*window_), 0U);
   EXPECT_EQ(PresetTestPeer::session(*window_).activeStreamingDataset(), 0U);
   EXPECT_TRUE(pumpUntil([&] { return !PresetTestPeer::session(*window_).playbackEngine().isPlaying(); }));
+}
+
+namespace {
+
+[[nodiscard]] PJ::RealSlider* timeSlider(PJ::MainWindow& window) {
+  return window.findChild<PJ::RealSlider*>(u"timeSlider"_s);
+}
+
+}  // namespace
+
+// The Streaming panel's Pause freezes the views on the retained window, so the slider scrubs that window, as a
+// paused playback does; the resume follows the live edge again.
+TEST_F(StreamingPresetTest, PausingTheStreamUnlocksScrubbingAndResumeFollowsLive) {
+  PJ::StreamingSourceManager& streams = PresetTestPeer::streams(*window_);
+  PJ::PlaybackEngine& playback = PresetTestPeer::session(*window_).playbackEngine();
+  const PJ::DatasetId dataset = startStream(streams, u"robot"_s);
+  ASSERT_NE(dataset, 0U);
+  ASSERT_TRUE(pumpUntil([&] { return playback.rangeMax().value > playback.rangeMin().value; }));
+  PJ::RealSlider* slider = timeSlider(*window_);
+  auto* pause = window_->findChild<QPushButton*>(u"buttonStreamingPause"_s);
+  ASSERT_NE(slider, nullptr);
+  ASSERT_NE(pause, nullptr);
+  ASSERT_TRUE(playback.isPlaying());
+  ASSERT_FALSE(slider->isEnabled()) << "following live locks the slider";
+
+  pause->click();
+  ASSERT_TRUE(pause->isChecked());
+  EXPECT_FALSE(playback.isPlaying());
+  EXPECT_TRUE(slider->isEnabled());
+  const double frozen_tip = playback.rangeMax().value;
+  slider->triggerAction(QAbstractSlider::SliderToMinimum);
+  const double scrubbed = playback.currentTime().value;
+  EXPECT_LT(scrubbed, frozen_tip) << "the scrub must move the cursor back";
+  ASSERT_TRUE(pumpUntil([&] { return datasetRowCount(streams.secondaryEngineForTests(), dataset) > 0; }));
+  EXPECT_DOUBLE_EQ(playback.currentTime().value, scrubbed) << "paused rows must not move the cursor";
+
+  pause->click();
+  ASSERT_FALSE(pause->isChecked());
+  EXPECT_TRUE(playback.isPlaying());
+  EXPECT_FALSE(slider->isEnabled());
+  EXPECT_GT(playback.currentTime().value, frozen_tip) << "the resume lands on the merged live edge";
+}
+
+// A stream started while streaming is paused writes into the pause buffer: it must not lock the slider either.
+TEST_F(StreamingPresetTest, AStreamStartedWhilePausedLeavesScrubbingUnlocked) {
+  PJ::StreamingSourceManager& streams = PresetTestPeer::streams(*window_);
+  PJ::PlaybackEngine& playback = PresetTestPeer::session(*window_).playbackEngine();
+  const PJ::DatasetId first = startStream(streams, u"first"_s);
+  ASSERT_NE(first, 0U);
+  ASSERT_TRUE(pumpUntil([&] { return playback.rangeMax().value > playback.rangeMin().value; }));
+  auto* pause = window_->findChild<QPushButton*>(u"buttonStreamingPause"_s);
+  ASSERT_NE(pause, nullptr);
+  pause->click();
+  ASSERT_FALSE(playback.isPlaying());
+
+  const PJ::DatasetId second = startStream(streams, u"second"_s);
+  ASSERT_NE(second, 0U);
+  EXPECT_FALSE(playback.isPlaying());
+  EXPECT_TRUE(timeSlider(*window_)->isEnabled());
+
+  pause->click();
+  EXPECT_TRUE(playback.isPlaying()) << "the resume follows live";
+}
+
+// Resume follows live only while a stream runs: with every stream ended during the pause, playback stays paused.
+TEST_F(StreamingPresetTest, ResumeAfterEveryStreamEndedLeavesPlaybackPaused) {
+  PJ::StreamingSourceManager& streams = PresetTestPeer::streams(*window_);
+  PJ::PlaybackEngine& playback = PresetTestPeer::session(*window_).playbackEngine();
+  const PJ::DatasetId dataset = startStream(streams, u"robot"_s);
+  ASSERT_NE(dataset, 0U);
+  ASSERT_TRUE(pumpUntil([&] { return playback.rangeMax().value > playback.rangeMin().value; }));
+  auto* pause = window_->findChild<QPushButton*>(u"buttonStreamingPause"_s);
+  ASSERT_NE(pause, nullptr);
+  pause->click();
+  ASSERT_TRUE(streams.stopDatasetAndWait(dataset, u"test"_s));
+
+  pause->click();
+  EXPECT_FALSE(playback.isPlaying());
+}
+
+// The Pause button stays enabled with no stream running: pausing streaming then must leave a file's playback alone.
+TEST_F(StreamingPresetTest, PausingStreamingWithNoStreamKeepsFilePlaybackPlaying) {
+  PJ::AppSession& app = PresetTestPeer::session(*window_);
+  const PJ::DatasetId file = pj_test::createDataset(app, "run.csv");
+  ASSERT_NE(file, 0U);
+  ASSERT_NE(pj_test::addScalarTopic(app, file, "/speed", /*first_ts=*/0, /*second_ts=*/10'000'000'000), 0U);
+  ASSERT_TRUE(app.seedPlaybackFromSession());
+  PJ::PlaybackEngine& playback = app.playbackEngine();
+  playback.play();
+  ASSERT_TRUE(playback.isPlaying());
+  auto* pause = window_->findChild<QPushButton*>(u"buttonStreamingPause"_s);
+  ASSERT_NE(pause, nullptr);
+
+  pause->click();
+  ASSERT_TRUE(pause->isChecked());
+  EXPECT_TRUE(playback.isPlaying()) << "a streaming pause paused the file's playback";
+
+  pause->click();
+  EXPECT_TRUE(playback.isPlaying());
 }
 
 // A sample stamped before the newest live one (a late arrival) can reach a paused stream.
@@ -797,6 +1166,97 @@ class DesktopStreamLayoutTest : public StreamingPresetTest {
           }
           pj_app_test::clickMessageBoxButton(box, {label});
         });
+  }
+
+  // A <transform> "owner/<id>" that doubles the series `input` (a raw <input> element) names.
+  static QString doublingTransform(const QString& id, const QString& input) {
+    return uR"(<transform api_version="1" backend="luau" id="%1" owner_plugin="owner">%2<output name="robot/%1"/>)"
+           uR"(<params><![CDATA[{}]]></params><script><![CDATA[-- pj-script: luau
+return { id="%1", name="%1", output="same",
+  create = function(p) return { calculate = function(t, v) return v * 2 end } end }
+]]></script></transform>)"_s.arg(id, input);
+  }
+
+  // The robot layout with the transform "owner/doubled" of the stream's "robot/data" (of `inputs`, raw <input>
+  // elements, when given), then `more_transforms`. The stream sends nothing until openGate().
+  [[nodiscard]] QByteArray gatedTransformLayout(const QString& more_transforms = {}, const QString& inputs = {}) const {
+    return robotLayout(uR"({"topic":"robot/data","gate_file":"%1"})"_s.arg(gatePath()))
+        .replace(
+            "</root>", uR"(<data_processors>%1%2</data_processors></root>)"_s
+                           .arg(
+                               doublingTransform(u"doubled"_s, inputs.isEmpty() ? streamInput(u"value"_s) : inputs),
+                               more_transforms)
+                           .toUtf8());
+  }
+
+  // The <input> naming `field` of the stream's "robot/data".
+  static QString streamInput(const QString& field) {
+    return uR"(<input name="robot/data/%1" topic="robot/data" field="%1" dataset_path="pj-stream://robot"/>)"_s.arg(
+        field);
+  }
+
+  [[nodiscard]] QString gatePath() const {
+    return probe_dir_.filePath(u"gate"_s);
+  }
+
+  void openGate() const {
+    QFile gate(gatePath());
+    ASSERT_TRUE(gate.open(QIODevice::WriteOnly));
+  }
+
+  [[nodiscard]] bool doubledIsLive() const {
+    return PresetTestPeer::session(*window_).sessionManager().dataProcessorService().isTransformLive("owner/doubled");
+  }
+
+  // The node of the live transform "owner/doubled"; 0 when there is none.
+  [[nodiscard]] PJ::NodeId doubledNode() const {
+    const auto recipes = PresetTestPeer::session(*window_).sessionManager().dataProcessorService().transformRecipes();
+    const auto doubled =
+        std::find_if(recipes.begin(), recipes.end(), [](const auto& recipe) { return recipe.key == "owner/doubled"; });
+    return doubled == recipes.end() ? PJ::NodeId{0} : doubled->node_id;
+  }
+
+  // Appends to `failures`, while `scope` lives, each derived restore failure reported, as "<level> <message>".
+  void watchRestoreFailures(QObject& scope, QStringList& failures) const {
+    QObject::connect(
+        window_->diagnosticBridge(), &PJ::QtDiagnosticBridge::diagnosticReported, &scope,
+        [&failures](int level, const QString&, const QString& id, const QString& message) {
+          if (id.endsWith(u"-restore-failed"_s)) {
+            failures.push_back(QString::number(level) + u" "_s + message);
+          }
+        });
+  }
+
+  // Opens `layout` from the app, where "owner/doubled" waits for the stream's topic and so is not asked about, then
+  // opens the gate: once the topic is there and the transform still cannot be restored, it is reported in one
+  // warning that gives the `reason`, and dropped, as "Continue without them" would have.
+  void expectReportedOnceItsTopicArrives(const QByteArray& layout, const QString& reason) {
+    QString asked;
+    answerNextQuestion(u"Start streaming"_s);
+    answerNextQuestion(u"Continue without them"_s, &asked);
+    ASSERT_TRUE(openLayoutFile(layout, /*interactive=*/true));
+    EXPECT_TRUE(asked.isEmpty()) << asked.toStdString();
+    QStringList failures;
+    QObject scope;
+    watchRestoreFailures(scope, failures);
+
+    openGate();
+    ASSERT_TRUE(pumpUntil([this] { return PresetTestPeer::curveKeys(*window_).size() == 1; }));
+    EXPECT_TRUE(pumpUntil([&failures] { return !failures.isEmpty(); }));
+    pj_app_test::flushQueuedEvents();
+    ASSERT_EQ(failures.size(), 1) << failures.join(u"\n"_s).toStdString();
+    EXPECT_TRUE(failures.front().startsWith(QString::number(static_cast<int>(PJ::DiagnosticLevel::kWarning))))
+        << failures.front().toStdString();
+    EXPECT_TRUE(failures.front().contains(u"owner/doubled"_s)) << failures.front().toStdString();
+    EXPECT_TRUE(failures.front().contains(reason)) << failures.front().toStdString();
+    EXPECT_FALSE(doubledIsLive());
+
+    const QString saved_path = probe_dir_.filePath(u"saved.pj4.xml"_s);
+    PresetTestPeer::saveLayoutFile(*window_, saved_path, /*include_data_source=*/true);
+    QFile saved_file(saved_path);
+    ASSERT_TRUE(saved_file.open(QIODevice::ReadOnly));
+    const QByteArray saved = saved_file.readAll();
+    EXPECT_FALSE(saved.contains(R"(id="doubled")")) << saved.toStdString();
   }
 
   // Declared in the derived fixture, so destroyed before the base's window_.
@@ -1051,6 +1511,265 @@ TEST_F(DesktopStreamLayoutTest, StreamCurveBindsWhenItsTopicArrivesAfterTheFiles
   EXPECT_EQ(plotDatasets(u"plot1"_s), std::vector<PJ::DatasetId>{streamSessions().value(u"robot"_s)});
 }
 
+// A transform saved with a stream-bound layout reads a topic the stream has not sent when the layout opens: the load
+// skips it, and it is created once the topic arrives, bound to that stream.
+TEST_F(DesktopStreamLayoutTest, StreamTransformIsRestoredWhenItsInputArrives) {
+  ASSERT_TRUE(openLayoutFile(gatedTransformLayout()));
+  ASSERT_FALSE(doubledIsLive());
+
+  openGate();
+  ASSERT_TRUE(pumpUntil([this] { return PresetTestPeer::curveKeys(*window_).size() == 1; }));
+  EXPECT_TRUE(pumpUntil([this] { return doubledIsLive(); }));
+  const auto recipes = PresetTestPeer::session(*window_).sessionManager().dataProcessorService().transformRecipes();
+  const auto doubled =
+      std::find_if(recipes.begin(), recipes.end(), [](const auto& recipe) { return recipe.key == "owner/doubled"; });
+  ASSERT_NE(doubled, recipes.end());
+  EXPECT_EQ(doubled->dataset_id, streamSessions().value(u"robot"_s));
+}
+
+// A stream that subscribes per topic sends only the topics something demands, so the waiting transform demands its
+// input until it is restored; afterwards the curve it feeds is what keeps the topic.
+TEST_F(DesktopStreamLayoutTest, AWaitingStreamTransformDemandsItsInputTopic) {
+  ASSERT_TRUE(openLayoutFile(gatedTransformLayout()));
+  ASSERT_FALSE(doubledIsLive());
+  const PJ::TopicDemandTracker& tracker = PresetTestPeer::session(*window_).topicDemandTracker();
+  const PJ::DatasetId stream = streamSessions().value(u"robot"_s);
+  EXPECT_EQ(tracker.activeTopics(stream), std::vector<QString>{u"robot/data"_s});
+
+  openGate();
+  EXPECT_TRUE(pumpUntil([this] { return doubledIsLive(); }));
+}
+
+// Opened from the app, the same layout does not ask about that transform: its input is a stream the layout starts,
+// not missing data, so it waits for the topic as it does under --layout.
+TEST_F(DesktopStreamLayoutTest, AppLoadKeepsAStreamTransformForItsInput) {
+  QString asked;
+  answerNextQuestion(u"Start streaming"_s);
+  answerNextQuestion(u"Continue without them"_s, &asked);
+  ASSERT_TRUE(openLayoutFile(gatedTransformLayout(), /*interactive=*/true));
+  EXPECT_TRUE(asked.isEmpty()) << asked.toStdString();
+  ASSERT_FALSE(doubledIsLive());
+
+  openGate();
+  EXPECT_TRUE(pumpUntil([this] { return doubledIsLive(); }));
+}
+
+// A transform whose input no source of the layout provides is still listed, alone; "Continue without them" drops it
+// and keeps the one that waits for its stream.
+TEST_F(DesktopStreamLayoutTest, AppLoadAsksOnlyAboutTheDerivedObjectsWhoseDataIsMissing) {
+  QString asked;
+  answerNextQuestion(u"Start streaming"_s);
+  answerNextQuestion(u"Continue without them"_s, &asked);
+  ASSERT_TRUE(openLayoutFile(
+      gatedTransformLayout(
+          doublingTransform(u"lost"_s, uR"(<input name="lost/data/value" topic="lost/data" field="value"/>)"_s)),
+      /*interactive=*/true));
+  EXPECT_TRUE(asked.contains(u"owner/lost"_s)) << asked.toStdString();
+  EXPECT_FALSE(asked.contains(u"owner/doubled"_s)) << asked.toStdString();
+
+  const QString saved_path = probe_dir_.filePath(u"saved.pj4.xml"_s);
+  PresetTestPeer::saveLayoutFile(*window_, saved_path, /*include_data_source=*/true);
+  QFile saved_file(saved_path);
+  ASSERT_TRUE(saved_file.open(QIODevice::ReadOnly));
+  const QByteArray saved = saved_file.readAll();
+  EXPECT_TRUE(saved.contains(R"(id="doubled")")) << "still waiting: " << saved.toStdString();
+  EXPECT_FALSE(saved.contains(R"(id="lost")")) << saved.toStdString();
+
+  openGate();
+  EXPECT_TRUE(pumpUntil([this] { return doubledIsLive(); }));
+}
+
+// Once the stream has sent the topic, a transform of it that still cannot be restored is not waiting for anything: it
+// is listed, here for a field the topic does not have.
+TEST_F(DesktopStreamLayoutTest, AppLoadListsAStreamTransformWhoseTopicHasArrived) {
+  ASSERT_TRUE(openLayoutFile(robotLayout()));
+  ASSERT_TRUE(pumpUntil([this] { return PresetTestPeer::curveKeys(*window_).size() == 1; }));
+
+  QString asked;
+  answerNextQuestion(u"Continue without them"_s, &asked);
+  ASSERT_TRUE(openLayoutFile(
+      robotLayout().replace(
+          "</root>", uR"(<data_processors>%1</data_processors></root>)"_s
+                         .arg(doublingTransform(u"doubled"_s, streamInput(u"nope"_s)))
+                         .toUtf8()),
+      /*interactive=*/true));
+  EXPECT_TRUE(asked.contains(u"owner/doubled"_s)) << asked.toStdString();
+  EXPECT_FALSE(doubledIsLive());
+}
+
+// A transform that waited for its stream's topic and still cannot be restored once it came, here for a field the
+// topic does not have, is reported then: the prompt left it out only because the topic had not arrived.
+TEST_F(DesktopStreamLayoutTest, AppLoadReportsAStreamTransformThatFailsOnceItsTopicArrives) {
+  expectReportedOnceItsTopicArrives(gatedTransformLayout({}, streamInput(u"nope"_s)), u"nope"_s);
+}
+
+// The same for a transform that also reads an input no source of the layout provides.
+TEST_F(DesktopStreamLayoutTest, AppLoadReportsAStreamTransformMissingAnotherInputOnceItsTopicArrives) {
+  expectReportedOnceItsTopicArrives(
+      gatedTransformLayout(
+          {}, streamInput(u"value"_s) + uR"(<input name="lost/data/value" topic="lost/data" field="value"/>)"_s),
+      u"lost/data/value"_s);
+}
+
+// The same for a transform whose script does not run.
+TEST_F(DesktopStreamLayoutTest, AppLoadReportsABrokenStreamTransformOnceItsTopicArrives) {
+  QByteArray layout = gatedTransformLayout();
+  layout.replace("return v * 2", "return v *");
+  ASSERT_TRUE(layout.contains("return v * end")) << layout.toStdString();
+  expectReportedOnceItsTopicArrives(layout, u"Expected identifier"_s);
+}
+
+// A stream input that names no topic waits for as long as its stream runs: nothing tells its series from one still to
+// come. The load does not ask about it, and the arrival of the stream's topics neither restores nor reports it.
+TEST_F(DesktopStreamLayoutTest, AppLoadKeepsAStreamTransformWhoseInputNamesNoTopic) {
+  QString asked;
+  answerNextQuestion(u"Start streaming"_s);
+  answerNextQuestion(u"Continue without them"_s, &asked);
+  ASSERT_TRUE(openLayoutFile(
+      gatedTransformLayout({}, uR"(<input name="robot/data/value" field="value" dataset_path="pj-stream://robot"/>)"_s),
+      /*interactive=*/true));
+  EXPECT_TRUE(asked.isEmpty()) << asked.toStdString();
+  QStringList failures;
+  QObject scope;
+  watchRestoreFailures(scope, failures);
+
+  openGate();
+  ASSERT_TRUE(pumpUntil([this] { return PresetTestPeer::curveKeys(*window_).size() == 1; }));
+  pj_app_test::flushQueuedEvents();
+  EXPECT_TRUE(failures.isEmpty()) << failures.join(u"\n"_s).toStdString();
+  EXPECT_FALSE(doubledIsLive());
+  const QString saved_path = probe_dir_.filePath(u"saved.pj4.xml"_s);
+  PresetTestPeer::saveLayoutFile(*window_, saved_path, /*include_data_source=*/true);
+  QFile saved_file(saved_path);
+  ASSERT_TRUE(saved_file.open(QIODevice::ReadOnly));
+  const QByteArray saved = saved_file.readAll();
+  EXPECT_TRUE(saved.contains(R"(id="doubled")")) << saved.toStdString();
+  EXPECT_TRUE(saved.contains(R"(dataset_path="pj-stream://robot")")) << saved.toStdString();
+}
+
+// A stream that stops before it sends the topic shows nothing missing: the same stream started again may still send
+// it. The transform stays kept through the stop and through an unrelated load, without a report, and is restored once
+// the restarted stream sends the topic.
+TEST_F(DesktopStreamLayoutTest, AppLoadKeepsAStreamTransformWhileItsStreamIsStopped) {
+  QString asked;
+  answerNextQuestion(u"Start streaming"_s);
+  answerNextQuestion(u"Continue without them"_s, &asked);
+  ASSERT_TRUE(openLayoutFile(gatedTransformLayout(), /*interactive=*/true));
+  EXPECT_TRUE(asked.isEmpty()) << asked.toStdString();
+  QStringList failures;
+  QObject scope;
+  watchRestoreFailures(scope, failures);
+
+  PJ::StreamingSourceManager& streams = PresetTestPeer::streams(*window_);
+  streams.stopAllAndWait(u"test"_s);
+  pj_app_test::flushQueuedEvents();
+  ASSERT_TRUE(streamSessions().isEmpty());
+  QFile data(probe_dir_.filePath(u"data.mock"_s));
+  ASSERT_TRUE(data.open(QIODevice::WriteOnly) && data.write("data.mock") > 0);
+  data.close();
+  const auto file_loaded = [this] {
+    const auto items = PresetTestPeer::session(*window_).catalogModel().items();
+    return std::any_of(
+        items.begin(), items.end(), [](const auto& item) { return item.topic_name == "mock/file_data"_L1; });
+  };
+  ASSERT_TRUE(PresetTestPeer::fileLoader(*window_).loadFile(data.fileName(), window_.get()));
+  ASSERT_TRUE(pumpUntil(file_loaded));
+  pj_app_test::flushQueuedEvents();
+  EXPECT_TRUE(failures.isEmpty()) << failures.join(u"\n"_s).toStdString();
+  EXPECT_FALSE(doubledIsLive());
+  const QString saved_path = probe_dir_.filePath(u"saved.pj4.xml"_s);
+  PresetTestPeer::saveLayoutFile(*window_, saved_path, /*include_data_source=*/true);
+  QFile saved_file(saved_path);
+  ASSERT_TRUE(saved_file.open(QIODevice::ReadOnly));
+  const QByteArray saved = saved_file.readAll();
+  EXPECT_TRUE(saved.contains(R"(id="doubled")")) << "still waiting: " << saved.toStdString();
+
+  PJ::layout_xml::StreamingSourceRef robot;
+  robot.id = u"robot"_s;
+  robot.plugin_id = QString::fromLatin1(kPluginId);
+  robot.plugin_manifest_id = QString::fromLatin1(kManifestId);
+  robot.plugin_config_json = uR"({"topic":"robot/data","gate_file":"%1"})"_s.arg(gatePath());
+  QString error;
+  const PJ::DatasetId restarted = streams.startFromLayout(robot, robot.plugin_config_json, error);
+  ASSERT_NE(restarted, 0U) << error.toStdString();
+  openGate();
+  EXPECT_TRUE(pumpUntil([this] { return doubledIsLive(); }));
+  EXPECT_TRUE(failures.isEmpty()) << failures.join(u"\n"_s).toStdString();
+  const auto recipes = PresetTestPeer::session(*window_).sessionManager().dataProcessorService().transformRecipes();
+  const auto doubled =
+      std::find_if(recipes.begin(), recipes.end(), [](const auto& recipe) { return recipe.key == "owner/doubled"; });
+  ASSERT_NE(doubled, recipes.end());
+  EXPECT_EQ(doubled->dataset_id, restarted);
+}
+
+// Dropping a waiting transform that still fails once its topic arrives releases the topic it demanded. No curve here
+// reads that topic, so nothing else holds it.
+TEST_F(DesktopStreamLayoutTest, DroppingAReportedStreamTransformReleasesItsInputTopic) {
+  QByteArray layout = gatedTransformLayout({}, streamInput(u"nope"_s));
+  const QByteArray curve = streamCurve(u"robot/data"_s, u"robot"_s).toUtf8();
+  ASSERT_TRUE(layout.contains(curve)) << layout.toStdString();
+  layout.replace(curve, "");
+  answerNextQuestion(u"Start streaming"_s);
+  answerNextQuestion(u"Continue without them"_s);
+  ASSERT_TRUE(openLayoutFile(layout, /*interactive=*/true));
+  const PJ::TopicDemandTracker& tracker = PresetTestPeer::session(*window_).topicDemandTracker();
+  const PJ::DatasetId stream = streamSessions().value(u"robot"_s);
+  ASSERT_NE(stream, 0U);
+  ASSERT_EQ(tracker.activeTopics(stream), std::vector<QString>{u"robot/data"_s});
+  QStringList failures;
+  QObject scope;
+  watchRestoreFailures(scope, failures);
+
+  openGate();
+  ASSERT_TRUE(pumpUntil([&failures] { return !failures.isEmpty(); }));
+  pj_app_test::flushQueuedEvents();
+  EXPECT_FALSE(doubledIsLive());
+  EXPECT_TRUE(tracker.activeTopics(stream).empty());
+}
+
+// The topic may arrive while the missing-data prompt is still open, when nothing is kept yet: the transform is
+// restored once the load ends, without waiting for another topic.
+TEST_F(DesktopStreamLayoutTest, StreamTransformIsRestoredWhenItsInputArrivedUnderThePrompt) {
+  answerNextQuestion(u"Start streaming"_s);
+  bool gate_open = false;
+  answerNextQuestion(u"Continue without them"_s, nullptr, [this, &gate_open] {
+    if (!gate_open) {
+      openGate();
+      gate_open = true;
+    }
+    const auto items = PresetTestPeer::session(*window_).catalogModel().items();
+    return std::any_of(items.begin(), items.end(), [](const auto& item) { return item.topic_name == "robot/data"_L1; });
+  });
+  ASSERT_TRUE(openLayoutFile(
+      gatedTransformLayout(
+          doublingTransform(u"lost"_s, uR"(<input name="lost/data/value" topic="lost/data" field="value"/>)"_s)),
+      /*interactive=*/true));
+  ASSERT_TRUE(gate_open);
+  EXPECT_TRUE(pumpUntil([this] { return doubledIsLive(); }));
+}
+
+// The restored transform is data that arrived late, not an edit: undoing an edit made before it arrived keeps it,
+// and so does the redo.
+TEST_F(DesktopStreamLayoutTest, UndoKeepsAStreamTransformRestoredAfterTheEdit) {
+  ASSERT_TRUE(openLayoutFile(gatedTransformLayout()));
+  PJ::PlotWidget* plot = PresetTestPeer::plot(*window_, u"plot1"_s);
+  ASSERT_NE(plot, nullptr);
+  plot->setStateId(u"edited"_s);
+  PresetTestPeer::recordDiscreteState(*window_);
+
+  openGate();
+  ASSERT_TRUE(pumpUntil([this] { return doubledIsLive(); }));
+  const PJ::NodeId node = doubledNode();
+
+  // Every history state holds the transform as a capture writes it, so neither step rebuilds it.
+  PresetTestPeer::undo(*window_);
+  ASSERT_NE(PresetTestPeer::plot(*window_, u"plot1"_s), nullptr) << "the edit is undone";
+  EXPECT_EQ(doubledNode(), node);
+  PresetTestPeer::redo(*window_);
+  ASSERT_NE(PresetTestPeer::plot(*window_, u"edited"_s), nullptr) << "the edit is redone";
+  EXPECT_EQ(doubledNode(), node);
+}
+
 // The report of a stream that could not start is a modal box in the app; the file the
 // layout reloads may finish while it is open, and the restore must still settle.
 TEST_F(DesktopStreamLayoutTest, RestoreSettlesWhenTheFilesFinishUnderTheStreamReport) {
@@ -1086,6 +1805,125 @@ TEST_F(DesktopStreamLayoutTest, AStreamThatFailsToStartIsReported) {
   EXPECT_EQ(visibleDialogs(), 0);
   ASSERT_EQ(warnings.size(), 1) << warnings.join(u'\n').toStdString();
   EXPECT_TRUE(warnings.front().contains(u"'bad'"_s)) << warnings.front().toStdString();
+}
+
+std::optional<std::pair<PJ::Timestamp, PJ::Timestamp>> datasetTimeBounds(
+    const PJ::DataEngine& engine, PJ::DatasetId ds) {
+  const PJ::DataReader reader(engine);
+  std::optional<PJ::Timestamp> lo;
+  std::optional<PJ::Timestamp> hi;
+  for (const PJ::TopicId tid : engine.listTopics(ds)) {
+    if (const auto meta = reader.getMetadata(tid); meta.has_value() && meta->total_row_count > 0) {
+      lo = lo ? std::min(*lo, meta->time_range_min) : meta->time_range_min;
+      hi = hi ? std::max(*hi, meta->time_range_max) : meta->time_range_max;
+    }
+  }
+  if (!lo.has_value()) {
+    return std::nullopt;
+  }
+  return std::pair<PJ::Timestamp, PJ::Timestamp>{*lo, *hi};
+}
+
+// Clearing streaming data via the Stream bar button (and Ctrl+Shift+C) empties active streams in place without
+// disconnecting them, dropping bound plots, showing a confirmation dialog, or touching co-loaded files.
+TEST_F(DesktopStreamLayoutTest, ClearStreamingDataKeepsConnectionPlotsAndFiles) {
+  auto* clear_button = window_->findChild<QPushButton*>(u"buttonStreamingClear"_s);
+  ASSERT_NE(clear_button, nullptr);
+  EXPECT_FALSE(clear_button->isEnabled()) << "disabled before any stream starts";
+
+  QFile data(probe_dir_.filePath(u"ref.mock"_s));
+  ASSERT_TRUE(data.open(QIODevice::WriteOnly) && data.write("ref.mock") > 0);
+  data.close();
+
+  ASSERT_TRUE(openLayoutFile(streamLayout(
+      {{u"plot_file"_s, fileCurve(u"ref.mock"_s)}, {u"plot_stream"_s, streamCurve(u"live/data"_s, u"live"_s)}},
+      {{u"live"_s, uR"({"topic":"live/data"})"_s}}, {u"ref.mock"_s})));
+  ASSERT_TRUE(pumpUntil([this] { return PresetTestPeer::curveKeys(*window_).size() == 2; }));
+  EXPECT_TRUE(clear_button->isEnabled());
+
+  PJ::StreamingSourceManager& streams = PresetTestPeer::streams(*window_);
+  const PJ::DatasetId stream_ds = streamSessions().value(u"live"_s);
+  ASSERT_NE(stream_ds, 0U);
+  PJ::DataEngine& primary = PresetTestPeer::session(*window_).sessionManager().dataEngine();
+  PJ::DatasetId file_ds = 0;
+  for (const PJ::DatasetId id : primary.listDatasets()) {
+    if (id != stream_ds) {
+      file_ds = id;
+    }
+  }
+  ASSERT_NE(file_ds, 0U);
+  ASSERT_TRUE(
+      pumpUntil([&] { return datasetRowCount(primary, stream_ds) >= 2 && datasetRowCount(primary, file_ds) > 0; }));
+  const std::size_t file_rows_before = datasetRowCount(primary, file_ds);
+  const QStringList curves_before = PresetTestPeer::curveKeys(*window_);
+  const auto pre_clear_bounds = datasetTimeBounds(primary, stream_ds);
+  ASSERT_TRUE(pre_clear_bounds.has_value());
+
+  clear_button->click();
+  EXPECT_EQ(visibleDialogs(), 0) << "clearing active streaming data runs immediately without confirmation";
+  EXPECT_TRUE(streams.hasActiveSession()) << "stream stays connected";
+  EXPECT_EQ(datasetRowCount(primary, file_ds), file_rows_before) << "co-loaded file is untouched";
+  EXPECT_EQ(PresetTestPeer::curveKeys(*window_), curves_before) << "plots keep their bound curves";
+  if (const auto immediate_bounds = datasetTimeBounds(primary, stream_ds); immediate_bounds.has_value()) {
+    EXPECT_GT(immediate_bounds->first, pre_clear_bounds->second) << "pre-clear stream samples must be dropped";
+  }
+
+  // New samples continue flowing into the same live dataset and plot, all strictly newer than pre-clear samples.
+  ASSERT_TRUE(pumpUntil([&] { return datasetRowCount(primary, stream_ds) > 0; }));
+  const auto post_clear_bounds = datasetTimeBounds(primary, stream_ds);
+  ASSERT_TRUE(post_clear_bounds.has_value());
+  EXPECT_GT(post_clear_bounds->first, pre_clear_bounds->second);
+  EXPECT_TRUE(streams.stopDatasetAndWait(stream_ds, u"test done"_s));
+  EXPECT_FALSE(clear_button->isEnabled()) << "disabled again once the last stream stops";
+}
+
+// Clearing while streaming is paused empties both the frozen primary view and the accumulated pause buffer (and resets
+// the playback range to [0, 0]) so resuming does not replay pre-clear buffered samples, and still follows live.
+TEST_F(DesktopStreamLayoutTest, ClearStreamingDataWhilePausedClearsPrimaryAndPauseBuffer) {
+  ASSERT_TRUE(openLayoutFile(streamLayout(
+      {{u"plot1"_s, streamCurve(u"live/data"_s, u"live"_s)}}, {{u"live"_s, uR"({"topic":"live/data"})"_s}})));
+  ASSERT_TRUE(pumpUntil([this] { return PresetTestPeer::curveKeys(*window_).size() == 1; }));
+
+  PJ::StreamingSourceManager& streams = PresetTestPeer::streams(*window_);
+  const PJ::DatasetId stream_ds = streamSessions().value(u"live"_s);
+  ASSERT_NE(stream_ds, 0U);
+  PJ::DataEngine& primary = PresetTestPeer::session(*window_).sessionManager().dataEngine();
+  PJ::DataEngine& paused = streams.secondaryEngineForTests();
+  auto& playback = PresetTestPeer::session(*window_).playbackEngine();
+  ASSERT_TRUE(pumpUntil([&] { return datasetRowCount(primary, stream_ds) >= 2 && playback.rangeMax().value > 0.0; }));
+
+  auto* pause_button = window_->findChild<QPushButton*>(u"buttonStreamingPause"_s);
+  auto* clear_button = window_->findChild<QPushButton*>(u"buttonStreamingClear"_s);
+  ASSERT_NE(pause_button, nullptr);
+  ASSERT_NE(clear_button, nullptr);
+
+  pause_button->click();
+  ASSERT_TRUE(pause_button->isChecked());
+  ASSERT_TRUE(pumpUntil([&] { return datasetRowCount(paused, stream_ds) > 0; }));
+
+  const auto paused_bounds_before = datasetTimeBounds(paused, stream_ds);
+  ASSERT_TRUE(paused_bounds_before.has_value());
+  ASSERT_GT(playback.rangeMax().value, 0.0);
+
+  clear_button->click();
+  EXPECT_EQ(datasetRowCount(primary, stream_ds), 0U) << "frozen primary view clears immediately";
+  EXPECT_DOUBLE_EQ(playback.rangeMin().value, 0.0) << "stale pre-clear range must reset while empty";
+  EXPECT_DOUBLE_EQ(playback.rangeMax().value, 0.0);
+  EXPECT_DOUBLE_EQ(playback.currentTime().value, 0.0);
+  if (const auto paused_bounds_after = datasetTimeBounds(paused, stream_ds); paused_bounds_after.has_value()) {
+    EXPECT_GT(paused_bounds_after->first, paused_bounds_before->second) << "pre-clear paused rows were dropped";
+  }
+  EXPECT_TRUE(streams.pauseBufferViolations().isEmpty());
+
+  // Resuming stays clean, never replays pre-clear paused rows, and continues receiving new samples.
+  pause_button->click();
+  ASSERT_FALSE(pause_button->isChecked());
+  EXPECT_TRUE(playback.isPlaying()) << "the resume follows live";
+  ASSERT_TRUE(pumpUntil([&] { return datasetRowCount(primary, stream_ds) > 0; }));
+  const auto primary_bounds_after = datasetTimeBounds(primary, stream_ds);
+  ASSERT_TRUE(primary_bounds_after.has_value());
+  EXPECT_GT(primary_bounds_after->first, paused_bounds_before->second);
+  EXPECT_TRUE(streams.pauseBufferViolations().isEmpty());
 }
 
 }  // namespace

@@ -611,10 +611,12 @@ Timeline::Timeline(QWidget* parent) : QWidget(parent) {
   name_splitter_->addWidget(view_);
   name_splitter_->setStretchFactor(0, 0);  // the column keeps its width
   name_splitter_->setStretchFactor(1, 1);  // the view absorbs extra space
-  name_splitter_->setSizes({timeline_detail::TimelineNamePanel::kDefaultWidth, 1 << 16});
+  name_column_width_ = timeline_detail::TimelineNamePanel::kDefaultWidth;
+  name_splitter_->setSizes({name_column_width_, 1 << 16});
   // Resizing the column shifts the view, so re-place the lock overlay; and
   // tell the host the user's chosen width so it sticks across rebuilds + persists.
   connect(name_splitter_, &QSplitter::splitterMoved, this, [this](int, int) {
+    name_column_width_ = name_splitter_->sizes().front();
     updateLockOverlayGeometry();
     emit nameColumnWidthChanged(nameColumnWidth());
     view_state_commit_debounce_.start();
@@ -890,12 +892,10 @@ void Timeline::setZoom(double px_per_ns) {
 }
 
 qint64 Timeline::viewportLeftDisplayNs() const {
-  // The horizontal scrollbar value is the scene-x of the visible left edge; map
-  // it back to display-ns under the current viewport (origin pinned at scene x=0).
   if (view_ == nullptr || view_->horizontalScrollBar() == nullptr) {
     return 0;
   }
-  return TimelineScene::pxToNs(static_cast<double>(view_->horizontalScrollBar()->value()), viewport_);
+  return scrolled_left_edge_.leftEdge(view_->horizontalScrollBar()->value(), viewport_);
 }
 
 int Timeline::viewportTopOffsetPx() const {
@@ -906,10 +906,12 @@ void Timeline::setViewportLeftDisplayNs(qint64 display_ns) {
   if (view_ == nullptr || view_->horizontalScrollBar() == nullptr) {
     return;
   }
-  // QScrollBar::setValue clamps to [min,max], so an out-of-range position (e.g.
-  // a wider window than at save time) lands at the nearest reachable edge.
-  const double scene_x = TimelineScene::nsToPx(display_ns, viewport_);
-  view_->horizontalScrollBar()->setValue(static_cast<int>(std::llround(scene_x)));
+  // An out-of-range position (a wider window than at save time) lands at the nearest reachable edge; clamped in 64
+  // bits, since a pixel past INT_MAX wraps when narrowed.
+  QScrollBar* bar = view_->horizontalScrollBar();
+  const qint64 wanted_px = std::llround(TimelineScene::nsToPx(display_ns, viewport_));
+  bar->setValue(static_cast<int>(std::clamp<qint64>(wanted_px, bar->minimum(), bar->maximum())));
+  scrolled_left_edge_.scrolledTo(display_ns, wanted_px, bar->value(), viewport_);
 }
 
 void Timeline::setViewportTopOffsetPx(int offset_px) {
@@ -919,11 +921,11 @@ void Timeline::setViewportTopOffsetPx(int offset_px) {
 }
 
 int Timeline::nameColumnWidth() const {
-  if (name_splitter_ == nullptr) {
-    return 0;
-  }
-  const QList<int> sizes = name_splitter_->sizes();
-  return sizes.isEmpty() ? 0 : sizes.front();
+  return std::max(name_column_width_, nameColumnFloor());
+}
+
+int Timeline::nameColumnFloor() const {
+  return name_panel_ == nullptr ? 0 : name_panel_->minimumWidth();
 }
 
 void Timeline::setNameColumnWidth(int width_px) {
@@ -940,6 +942,7 @@ void Timeline::resizeNameColumn(int width_px) {
   if (name_splitter_ == nullptr || width_px <= 0) {
     return;
   }
+  name_column_width_ = width_px;
   const QList<int> sizes = name_splitter_->sizes();
   if (sizes.size() == 2) {
     const int total = sizes[0] + sizes[1];
@@ -1938,13 +1941,13 @@ void Timeline::mouseReleaseEvent(QMouseEvent* event) {
   }
   if (dragging_reference_) {
     dragging_reference_ = false;
-    reference_item_->setGrabbed(false);  // back to the idle light-blue needle
+    reference_item_->setGrabbed(false);  // back to the idle magenta needle
     event->accept();
     return;
   }
   if (dragging_playhead_) {
     dragging_playhead_ = false;
-    playhead_item_->setGrabbed(false);  // back to the idle pink needle, pill hidden
+    playhead_item_->setGrabbed(false);  // back to the idle blue needle, pill hidden
     event->accept();
     return;
   }

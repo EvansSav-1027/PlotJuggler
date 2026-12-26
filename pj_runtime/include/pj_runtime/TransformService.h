@@ -37,8 +37,9 @@ class SessionManager;
 // guarantees its readers: pj_scene3D/docs/ARCHITECTURE.md "TF buffer contract".
 //
 // THREADING: public methods run on the GUI thread. The registered ingest-tap
-// callback is the sole worker-thread entry point; its buffer routing uses a
-// private mutex, while TransformBuffer provides its own reader/writer lock.
+// callback is the sole worker-thread entry point; map lookup uses tap_mutex_
+// and per-dataset routing/lifecycle transitions serialize under each slot's
+// mutex, while TransformBuffer provides its own reader/writer lock.
 class TransformService : public QObject {
   Q_OBJECT
  public:
@@ -62,8 +63,8 @@ class TransformService : public QObject {
   // for the whole TF history.
   void ingestFrameTransformsForDataset(PJ::DatasetId dataset_id);
 
-  /// Drains any store entries the tap did not feed (no-op with the tap active),
-  /// then signals docks.
+  /// Drains the store entries the tap does not feed (every topic without the tap; with it, the topics no parser
+  /// binds), then signals docks. SessionManager::publishDatasetRows calls it after each row publication.
   void publishTransforms(PJ::DatasetId dataset_id);
 
   // Bounds the dataset's TransformBuffer to a rolling cache window so a live-streaming session does not retain every TF
@@ -82,6 +83,20 @@ class TransformService : public QObject {
   // sites.
   void invalidateAll();
 
+  // Streaming pause, as the stores have it: from pauseDataset() the tap writes the dataset's transforms into a paused
+  // buffer seeded from the active one (O(1), copy on first write), so the active buffer every 3D dock and layer holds
+  // stops changing; retention trims only the paused buffer. resumePausedDatasets() gives each active buffer its paused
+  // state (keeping its identity), applies its cache window and emits datasetTransformsReady; call it after the stores'
+  // flush and before the resume's ingest announcement, so the docks' live tick finds the merged tree.
+  // dropPausedTransforms() discards a paused buffer, with the stream's paused rows. An invalidation keeps a paused
+  // dataset paused with an empty tail, which ingestFrameTransformsForDataset seeds from its rebuild; that tail misses
+  // what the tap delivered before the invalidation, so the resume rebuilds such a dataset from the primary store, which
+  // the flush has just filled with the paused rows. Only
+  // with the tap active: without it, TF comes from the primary store, which the pause already freezes. GUI thread.
+  void pauseDataset(PJ::DatasetId dataset_id);
+  void resumePausedDatasets();
+  void dropPausedTransforms(PJ::DatasetId dataset_id);
+
   /// Starts an in-place reload generation without disturbing the active buffer.
   /// A repeated begin discards the unfinished staging generation and starts fresh.
   void beginReplacingLoad(PJ::DatasetId dataset_id);
@@ -96,8 +111,9 @@ class TransformService : public QObject {
   /// An inactive-tap service rebuilds from the restored ObjectStore history.
   void abortReplacingLoad(PJ::DatasetId dataset_id);
 
-  // Incremental, UID-keyed ObjectStore ingest for a service with no active tap; with the tap active it returns false
-  // immediately (the pushing worker already updated the buffer). GUI-thread only.
+  // Incremental, UID-keyed ObjectStore ingest. With the tap active the pushing worker already updated the buffer for
+  // every parser-backed topic, so only topics without a parser binding (objects written straight into the store, e.g.
+  // by a toolbox) are drained. GUI-thread only.
   //
   // The bool reports whether THIS call applied any transforms, NOT a reliable "something changed" signal for repaint
   // gating: the per-topic cursor is shared across sibling docks, so a sibling tick may have advanced it already and
@@ -115,6 +131,10 @@ class TransformService : public QObject {
   // than the brake rate, or wait for the ingest to end, rather than whenever the revision moves.
   [[nodiscard]] std::shared_ptr<const pj::tf::TransformSnapshot> snapshot(PJ::DatasetId dataset_id);
 
+  // Rebuilds `dataset_id`'s active buffer from its durable ObjectStore entries, dropping any removed or overwritten
+  // frames. GUI-thread only.
+  void rebuildFromStore(PJ::DatasetId dataset_id);
+
  signals:
   // Emitted after a progressive publication, completed load generation, or
   // explicit rebuild so docks refresh what they derived from the dataset's TF.
@@ -122,24 +142,17 @@ class TransformService : public QObject {
 
  private:
   // For every TF topic, drain entries since the per-topic UID cursor and ingest
-  // them. GUI-thread only. Returns true if any transform was applied.
-  bool ingestNewerThanCursor(PJ::DatasetId dataset_id);
+  // them. `skip_parser_backed` leaves the topics the ingest tap already delivers. GUI-thread only. Returns true if any
+  // transform was applied.
+  bool ingestNewerThanCursor(PJ::DatasetId dataset_id, bool skip_parser_backed);
 
   // Worker-thread callback registered by activateIngestTap. Parser bindings are
   // resolved per call, and no payload bytes survive its return.
   void ingestTappedObject(
       PJ::ObjectTopicId topic_id, PJ::DatasetId dataset_id, PJ::Timestamp store_ts, PJ::sdk::PayloadView bytes);
 
-  // Returns the active or staging target for the worker tap, creating a
-  // kKeepAll active buffer on first use. Thread-safe internal counterpart of
-  // the GUI-affine transformBuffer().
-  [[nodiscard]] std::shared_ptr<pj::tf::TransformBuffer> transformBufferForTap(PJ::DatasetId dataset_id);
-
   // Drops only the drain cursor/classification state for one dataset.
   void resetDrainState(PJ::DatasetId dataset_id);
-
-  // Restores the active buffer from durable ObjectStore entries.
-  void rebuildFromStore(PJ::DatasetId dataset_id);
 
   // Per-topic ingest cursor: the SequentialUID of the last entry drained into the buffer. UIDs are stable across
   // front-eviction and per-topic SPARSE (allocation is process-global), so the next tick resumes strictly forward via
@@ -152,15 +165,32 @@ class TransformService : public QObject {
   };
 
   struct BufferSlot {
+    /// Serializes tap writes against lifecycle transitions (pause, resume, reload, invalidation) for this dataset.
+    /// Lock order: never acquire tap_mutex_ or parser locks while holding slot.mutex; TransformBuffer's internal lock
+    /// is strictly below slot.mutex.
+    std::mutex mutex;
     std::shared_ptr<pj::tf::TransformBuffer> active;
     std::shared_ptr<pj::tf::TransformBuffer> staging;
+    std::shared_ptr<pj::tf::TransformBuffer> paused;  ///< the tap's target during a streaming pause
+    bool paused_reseeded = false;  ///< an invalidation re-seeded `paused`: the resume rebuilds instead of adopting it
+    /// Bumped under slot.mutex by invalidateDataset/invalidateAll/explicit rebuild: an in-flight pre-clear tap that
+    /// captured an earlier generation before decoding aborts instead of writing pre-clear edges into the fresh buffer.
+    uint64_t invalidation_generation = 0;
     std::chrono::nanoseconds cache_window = std::chrono::nanoseconds::max();
     bool replacement_in_progress = false;
   };
 
-  // Returns the active buffer, creating it from the slot policy. Caller holds
-  // tap_mutex_.
+  // Look up (creating if absent) or find a dataset's slot under tap_mutex_. Entries are never erased while the
+  // service lives, so the returned reference/pointer stays valid after tap_mutex_ is released.
+  [[nodiscard]] BufferSlot& slotFor(PJ::DatasetId dataset_id);
+  [[nodiscard]] BufferSlot* findSlot(PJ::DatasetId dataset_id);
+
+  // Returns the active buffer, creating it from the slot policy. Caller holds slot.mutex.
   [[nodiscard]] std::shared_ptr<pj::tf::TransformBuffer> ensureActiveLocked(BufferSlot& slot);
+
+  // Returns the staging, paused or active target for the worker tap, creating a
+  // kKeepAll active buffer on first use. Caller holds slot.mutex.
+  [[nodiscard]] std::shared_ptr<pj::tf::TransformBuffer> activeTapTargetLocked(BufferSlot& slot);
 
   PJ::SessionManager& session_;
   mutable std::mutex tap_mutex_;
@@ -172,6 +202,9 @@ class TransformService : public QObject {
   // streaming tick.
   std::unordered_map<uint32_t, TfCursor> tf_cursors_;
   std::unordered_set<uint32_t> non_tf_topics_;
+  // Topics found with a parser binding while the tap is active: the tap feeds them, so the incremental drain skips them
+  // without taking the store and binding locks again. Cleared with non_tf_topics_, since a reload rebinds parsers.
+  std::unordered_set<uint32_t> tap_topics_;
   std::optional<PJ::ObjectIngestTapRegistry::TapLease> tap_lease_;
   bool tap_active_ = false;
   // snapshot()'s last answer per dataset, reused while its revision is current (a

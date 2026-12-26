@@ -2,11 +2,18 @@
 
 How the runtime services are wired to each other and to the shell, and the contracts
 that are not obvious from one header. Each public header's doc-comment owns its API
-contract; the module entry point is [../CLAUDE.md](../CLAUDE.md). The derived-data
+contract; the module entry point is [../AGENTS.md](../AGENTS.md). The derived-data
 engines (on-demand, batch and series, scheduling, TF clocks) are designed in
 [docs/derived_objects/ARCHITECTURE.md](../../docs/derived_objects/ARCHITECTURE.md), cited below as
 "derived_objects" plus a heading name. Evidence behind the choices is in
 [TECHNICAL_NOTES.md](./TECHNICAL_NOTES.md).
+
+Sections: [Link surface](#link-surface) · [Session and data lifecycle](#session-and-data-lifecycle) ·
+[Plugin hosts](#plugin-hosts) · [Data processors](#data-processors) ·
+[Marker rules](#marker-rules-batchengine) · [On-demand engine](#on-demand-engine) ·
+[Layout persistence](#layout-persistence) · [TF](#tf-transformservice) ·
+[Recording](#recording) · [Source cache](#source-cache) · [Agent tools](#agent-tools) ·
+[Network services](#network-services) · [Known gaps](#known-gaps).
 
 ## Link surface
 
@@ -21,8 +28,8 @@ Public (`pj_runtime/CMakeLists.txt`): `Qt6::Core`, `Qt6::Network`, `Qt6::Xml`,
   `applyFilter` through the Luau filter catalogue and `BatchEngine` runs rules through
   `runMarkerScript`.
 - On `EMSCRIPTEN` the `pj_marketplace` link is dropped and only `pj_marketplace/include`
-  is added as a private include directory, so `DiagnosticHistory`'s lightweight
-  `QtDiagnosticBridge` type still compiles.
+  is added as a private include directory, so the marketplace headers that
+  `ExtensionCatalogService` and `PluginRuntimeCatalog` include still compile.
 
 Private: `plotjuggler_sdk::source` (not on WebAssembly; the source-cache mechanics
 `SourceCacheStore` wraps), `tsl::robin_map`, `pj_internal_fmt`, and `mcap::mcap` (not on
@@ -62,7 +69,9 @@ does not link it.
   and its earliest-sample pin is held so the time origin does not move (a static
   reference's pin is dropped instead, as it never sets the origin). Otherwise the range
   shrinks to the other datasets and the playhead is clamped there, or the origin jumps and
-  the shell shifts the playhead with it. Commit and rollback re-pin the origin from the data
+  the playhead jumps with it. On every origin move (the no-arg `displayOffsetChanged`)
+  `AppSession` recomputes the range and shifts the playhead by the move, so it stays on the
+  same absolute instant. Commit and rollback re-pin the origin from the data
   left and emit `refillClosed`, on which `AppSession` recomputes the range (a rollback
   restoring only object topics notifies no ingest); `FileLoader` rebuilds the catalog before
   the commit, since its write host notifies nothing. Both scans
@@ -77,11 +86,15 @@ does not link it.
   the anchor (leftmost on the display axis) keeps its clock and ids, the others are
   shifted into it by their relative display offset and removed from the catalog, scalar
   topics union by name, object topics fuse by name, and the anchor is relabelled
-  `<label>_merged` (`setDatasetDisplayName`, an engine relabel). The consumed datasets keep their labels, which now
+  `<label>_merged` (`setDatasetDisplayName`, an engine relabel). The anchor's eager filters replay over its merged
+  topics (`rebindAndRecomputeForReplacedSources`, as a reload does); its marker sets are concatenated, not re-run
+  ("Bindings" under Marker rules). The consumed datasets keep their labels, which now
   address the anchor, but are listed nowhere (`DataEngine::isMergedAway`) and are never a load's target: `FileLoader`
   opens a consumed file again as a new dataset. `objectMergeConflicts(selected)` is the builtin-object-type preflight (it also
-  reports same-named marker topics whose scope, target or owner differ); a successful merge
-  emits `datasetsMerged(anchor, consumed)`.
+  reports same-named marker topics whose scope, target or owner differ). It refuses a followed live stream, such a
+  conflict, and a dataset a load or a refill still writes into (`anyStillWritten`); a successful merge
+  emits `datasetsMerged(anchor, consumed)`. Every persistent derived recipe reading a consumed dataset moves to the
+  anchor; a preview reading one is removed, not restored (derived_objects "Life cycle of recipes and results").
 - **On-demand wiring** (derived_objects "The on-demand pipeline", "Streaming"): requests every demanded recipe at the
   playhead in its dataset's raw time; forwards the demand tracker's active sets
   (`OnDemandService::setDemand`); requests a recipe installed or newly demanded at the
@@ -125,10 +138,18 @@ does not link it.
   same `datasetTopicIds`; "Remove all Datasets", a load's cleanup, a stream discard and a
   preset or layout-import rollback remove them silently. A removed output can live in a
   surviving dataset (a transform's output lives in its first input's dataset), so
-  `removeDataset` returns whether it removed any and the caller then calls
-  `CatalogModel::rebuildIfChanged`. A fan-out reload erases the dataset it replaces with the
-  cascade off: the workspace restore that follows rebinds those processors. Calling
-  `dataEngine().removeDataset` directly leaves the memoized earliest-sample origin stale.
+  `removeDataset` returns whether it removed any. Calling `dataEngine().removeDataset`
+  directly leaves the memoized earliest-sample origin stale.
+- **Removing one dataset.** `removeDatasetStorage(SessionManager&, CatalogModel&, DatasetId)` (`CatalogModel.h`) is the one
+  erase of a single dataset's storage, whoever removes it (the shell's "Remove", a load's
+  cleanup, a stream start that never launched): TF buffer, object topics, catalog items (no
+  tombstone), then `removeDataset`, rebuilding the catalog when a removed processor's output
+  lived in another dataset. Its header comment holds the order and what breaks if it changes.
+  The pause buffer and the active stream follow on `datasetRemoved`. The caller stops the
+  writers into the dataset first and keeps its own policy (references, undo, playhead). A
+  fan-out reload erases the dataset it replaces with the cascade off: the workspace restore
+  that follows rebinds those processors. "Remove all" is not N of these: it clears every
+  store at once (`pj_app`'s `MainWindow::removeAllDatasets`).
 - **Dataset identity registry.** `DatasetId` → normalized full path
   (`setDatasetSourcePath` / `datasetSourcePath`, written by `pj_app`'s `FileLoader`;
   `DatasetInfo::source_name` is only a display label and cannot tell same-basename files
@@ -147,7 +168,10 @@ does not link it.
   observer infers a supersede or leaks state bound to the old token. At most one ingest per
   dataset is tracked, and `liveEntry(token)` is the one definition of staleness.
   `updateIngest(token, current, total)` publishes the dataset's flushed topics **before**
-  the staleness gate (a publish-ordering slip can never drop data) and reports
+  the staleness gate (a publish-ordering slip can never drop data), through
+  `publishDatasetRows`, which runs the eager-filter and marker step `commitChunks` runs. A live
+  `endIngest` publishes the same way before its terminal: a producer's final flush (a fan-out
+  entry, a toolbox import, a headless provider) lands after its last tick. `updateIngest` reports
   `ingestProgressed` factually, also after a stop was requested; freezing a stopping row is
   presentation policy in `IngestProgressController`. **Cancellation intent wins:** after
   `requestCancel(token, keep_partial)` whichever terminal arrives reports `kCancelled`;
@@ -156,6 +180,24 @@ does not link it.
   `activeIngests()`, and the `ingestBegan` / `ingestProgressed` / `ingestEnded` signals.
   Honouring `keep_partial` is the producer's job; the rows and their UI policy are
   `pj_app`'s `IngestProgressController` (see `pj_app/docs/ARCHITECTURE.md`).
+- **Producer contract.** Rows a producer writes straight into the stores are published (the eager filters start to
+  advance over them, the marker rules on their inputs go stale, `samplesIngested` announces them, then the dataset's
+  TF is published: `TransformService::publishTransforms` drains the `FrameTransforms` entries no ingest tap feeds and
+  emits `datasetTransformsReady`, except while a reload's refill is open) before the producer's terminal; the filters are current with them once the derived series settled (`derivedSettled`, "Sliced
+  flush advance"). Publication goes through
+  `publishDatasetRows` or a stream's tick: a file load's progress and end, a fan-out entry's end, a reload's commit or
+  rollback (`RefillGuard`, rows only), a stream's tick, stop and resume, a toolbox's progress, release, notify and teardown
+  (`ToolboxRuntimeHost` `on_rows_flushed`, bound in both `pj_app` owners), a headless provider's import. Rows left
+  unpublished reach no filter output and no marker, and a curve or a scene never sees them. A removed dataset
+  publishes nothing: `notifyIngest` drops a dataset that no longer exists, so a stream tick or an ingest end queued
+  before the removal neither wakes a consumer nor marks it live again. A stale token emits no lifecycle signal
+  (`liveEntry`), while `updateIngest` still publishes its rows for an existing dataset. A producer adds no TF call of its
+  own, except where TF arrives without rows: a toolbox's write-surface TF at a notify and at its host's teardown
+  (`on_transforms_written`) and a
+  reload's end (`commitReplacingLoad` adopts the staged transforms, then the load end's publication drains the new
+  generation's canonical entries; a rollback drops the staging buffer and the active one was never drained into). Streams
+  feed TF through the ingest tap and the 3D docks' live drain. `pj_app`'s `tests/producer_conformance_test.cpp` enters
+  each producer as production does and checks this.
 - **Loader metadata.** `setDatasetMetadata` / `datasetMetadata` / `clearDatasetMetadata`
   hold one loader-supplied JSON document per dataset, attributed to the emitting plugin,
   bounded by `validateDatasetMetadata`; a rejection keeps the previous document and never
@@ -242,12 +284,41 @@ does not link it.
   samples are disowned (`DataEngine::evictTopicHistory`) when a real reference arrives, so
   they never draw a bogus flat segment.
 
+### Streaming pause buffer
+
+`PauseBuffer` holds what the streams write while the user pauses: a `DataEngine` and an `ObjectStore` beside
+`SessionManager`'s, which stay still so the views show a frozen snapshot. `pj_app`'s `StreamingSourceManager` owns it,
+keeps the pause flag and the sessions, and calls it at each step:
+
+- A new stream's dataset and time domain are mirrored with the primary's ids (`mirrorDataset`); `DataSourceRuntimeHost`
+  registers each topic on both sides, so the flush matches topics by dataset and name.
+- Pausing points every host's write targets at the buffer, its dataset's TF first (`TransformService::pauseDataset`);
+  resuming points them back, then `flushInto` moves every chunk and entry into the primary without copying, hands the
+  paused TF back (`resumePausedDatasets`) and returns the datasets whose rows reached the primary (a refusing store
+  adds none), for the caller's catch-up, and the error of a store that refused (`pj_app` reports it as a `pause-merge-failed` diagnostic).
+- `DataEngine::flushTo` and `ObjectStore::flushTo` refuse as a whole when one source topic has no destination, or (for
+  objects) one stored as a log on one side only. So the buffer drops its orphans (`dropOrphans`): the datasets the
+  primary no longer lists (or a merge consumed), with their paused TF, and the paused topics with no twin of the same
+  name and storage kind there, empty ones included, since an object push in flight at the resume can still land in
+  one. It runs before each flush and each mirror, and `StreamingSourceManager` runs it on
+  `SessionManager::datasetRemoved` and `objectTopicsEvicted`, sparing the gone datasets a live stream still writes
+  into (a merge consumes one before its handler stops the stream). An eraser owes the buffer nothing; the runtime
+  audit (`violations`) reports each orphan holding rows or entries.
+- A stream's tick trims the buffer while paused (`enforceRetention`), the primary otherwise.
+- The per-topic object budget a tick sets (`setObjectRetentionBudget`) also reaches the frozen primary, which evicts
+  nothing until the resume's flush applies it: a window or budget raised during the pause holds for the merged tail.
+
+The hosts keep raw pointers to the buffer's stores and their workers write through them, so its owner destroys it only
+after every worker is joined and every host gone.
+
 ### Playback and view hosts
 
 - `PlaybackControlHost` (`pj.playback.v1`): topic conversion rejects unknown or ambiguous
   topics (`CatalogModel::datasetForTopic`); the optional `to_display_time_for_source` slot
   selects a live catalog source handle. `MainWindow` supplies the per-source display
-  offsets and rejects unloaded handles.
+  offsets and rejects unloaded handles. `callInProgress()` exposes a re-entrancy guard
+  that Custom Widget docks check to defer calls back into a plugin while a plugin drives
+  playback.
 - `ViewportRuntimeHost` (`pj.viewport.v1`): zoom/reset scoped by `pj_app`'s
   `PluginPlotTabsController` to the calling plugin's tabs; times are display-axis seconds.
 - `PlotTabsRuntimeHost` (`pj.plot_tabs.v1`): `PluginPlotTabsController` enforces ownership
@@ -263,6 +334,8 @@ does not link it.
 - `IDataWidget::finishRestore()` is called once the data a just-loaded `xmlLoadState`
   refers to is final: by `pj_app` after a layout load, by `pj_plotting`'s `DockWidget`
   after a paste or family switch into loaded data.
+- `IDataWidget::discardAllDataReferences()` is called by `pj_app` on every dock for "Remove all Datasets", through
+  `DockWidget`: a widget drops what waits for data that is not loaded, so nothing binds when the same data loads again.
 - `IObjectViewer` pairs with `CatalogModel`'s `cleared()` / `itemsRemoved()` signals.
 
 ## Plugin hosts
@@ -329,8 +402,20 @@ does not link it.
   every progress callback as "new rows are reader-visible" (`pj_app` mirrors
   `FileLoader::publishIngestProgress`). `on_data_changed` reports contexts created or
   released since the last notify plus every context mid-import, so a growing import keeps
-  playback focus. `requestStopActiveIngests()` is a flag-only cooperative stop with
+  playback focus. Rows that become visible outside a progress tick reach `on_rows_flushed` (the shell publishes
+  them): the write surface's commits at a notify or a progress tick, a release that claims no ingest finish, and the
+  contexts teardown flushes. `requestStopActiveIngests()` is a flag-only cooperative stop with
   keep-partial semantics (the toolbox ABI has no host-side rollback).
+- **TF from the write surface.** `push_owned_object` writes straight into the ObjectStore
+  with no parser, so no ingest tap sees it. `DatastoreToolboxHost` records the topics that
+  gained an entry; each notify resolves them through `ObjectStore::descriptor` and reports
+  the datasets of the `kFrameTransforms` ones through `on_transforms_written`, right after
+  `on_data_changed`, and so does the host's destructor, so a toolbox that writes only TF and closes
+  without a notify still has its frames drained. Both toolbox owners in `pj_app` drain those datasets from the store
+  (`SessionManager::publishDatasetTransforms`, the same step and guards as a row publication's: nothing while a
+  refill is open or for a removed dataset); a write-surface TF entry of a dataset whose rows publish
+  (`on_rows_flushed`, a progress tick, the ingest end) is drained by that publication too. They stay out of
+  `on_data_changed`'s list, which drives playback focus.
 - **Source capture.** With `ParserIngestDeps::capture_service` and `capture_provider_id`,
   every fresh context is armed at creation. Release commits (the
   `SourceCaptureService::finalize` gate on the release caller's thread, then the store's
@@ -395,11 +480,12 @@ The optional settings store (SDK `SettingsStoreService` / `SettingsView`; host s
   or, for an owner with no plugin (an MCP agent), from `registerAdHocOwner`.
   `PluginRuntimeCatalog` refuses plugin ids starting with `kAgentIdPrefix` (`agent-`),
   so such owners never collide with a plugin.
-- **`PluginRuntimeCatalog`** resolves duplicate ids by authoritative → compatibility →
-  version → folder priority, then hard-rejects a winner with a malformed version or an
-  incompatible host contract. An authoritative copy still shadows every managed fallback,
-  so a broken `--plugin-dir` build fails visibly instead of silently testing another
-  plugin. This resolution is host policy; the SDK stays a thin discovery/loader layer.
+- **`PluginRuntimeCatalog`** resolves duplicate ids by static registration → compatibility
+  first (a candidate with a malformed version, incompatible ABI/SDK floor, or reserved
+  `agent-` id is rejected on sight and never claims its id, regardless of folder) →
+  authoritative → version → folder priority. An incompatible `--plugin-dir` copy therefore
+  falls back to a compatible managed copy with an error and fallback warning rather than
+  shadowing it. This resolution is host policy; the SDK stays a thin discovery/loader layer.
   `registerStaticPlugins` applies the same gate to linked-in plugins (the WebAssembly
   path).
 - **`ParserRoutingService`** (owned by `ExtensionCatalogService`): for encodings in the SDK
@@ -441,7 +527,7 @@ The optional settings store (SDK `SettingsStoreService` / `SettingsView`; host s
   | `host_version`, `platform` | strings |
   | `core` | built-in features: `id`, `name`, `summary`, `entry_point` |
   | `limitations` | known limitations: `id`, `summary` |
-  | `loaded` | plugins in this process: `id`, `name`, `version`, `category`, `summary`, `entry_point`, `in_registry` (bool) |
+  | `loaded` | DataSource, Toolbox and MessageParser plugins in this process (omits Widget plugins): `id`, `name`, `version`, `category`, `summary`, `entry_point`, `in_registry` (bool) |
   | `installed_not_loaded` | `id`, `name`, `version`, `category`, `summary`, optional `reason` (`disabled`, `needs_restart`, `incompatible`); no `entry_point` |
   | `available` | installable registry entries: `id`, `name`, `version`, `category`, `summary`, `entry_point` |
   | `registry` | `state` and `reason`, both always present |
@@ -550,7 +636,8 @@ The optional settings store (SDK `SettingsStoreService` / `SettingsView`; host s
   so it also announces those outputs, chained ones included, through
   `SessionManager::notifyIngest` (non-live) and plots drop their cached samples. A reload's
   rebind fires neither and returns its outputs for the caller to announce:
-  `RefillGuard::recomputeProcessors` runs it and then re-runs the dataset's marker rules once. `materializedTopicNames(recipe)`
+  `RefillGuard::recomputeProcessors` runs it, and `RefillGuard::commit` re-runs the dataset's marker rules once, after
+  the topics the reload dropped are retired, so a rule over one fails as a fresh run does. `materializedTopicNames(recipe)`
   is the vocabulary series keys are rooted at (a grouped `"t:a,b"` is one topic `"t"`).
 - **Time-sliced create.** A new persistent transform replays only the first
   `kMaterializationSliceBudget` slice inside the call (so an early script failure is still
@@ -562,9 +649,36 @@ The optional settings store (SDK `SettingsStoreService` / `SettingsView`; host s
   and edits stay synchronous. The browser build runs Qt on the page's main thread (no
   `PROXY_TO_PTHREAD`), which is why a long replay must yield. Whole-series GUI readers call
   `DataEngine::awaitCompleteSeries(topic)` (the toolbox `read_series_arrow` bridge,
-  `pj_app`'s marker-generator series resolver); the barrier does nothing on another thread,
+  `AppSession`'s marker-generator series resolver); the barrier does nothing on another thread,
   where a toolbox worker gets the current, possibly partial, rows. Only a new single-input
   node's first replay is sliced ([Known gaps](#known-gaps)).
+- **Sliced flush advance.** `SessionManager::publishDatasetRows` (a load's progress and end) calls `advanceSliced`: the
+  nodes reading the published topics join a backlog, one `kMaterializationSliceBudget` slice runs inline and the
+  materialization timer runs the rest, in topological order, `kMaterializationWriterGap` apart while an ingest is
+  active (back to back, the ticks starve the loader's writer of the engine lock; TECHNICAL_NOTES "A load's flush
+  advance"). A slice's budget counts from when it holds the engine
+  lock and is checked every 16 rows (every row for a Python node), so a loader's commit waits at most one slice. The
+  readers of a node a slice advanced join the backlog. A multi-input node steps only when nothing upstream of it has
+  work left, and a multi-input transform created over one finishes its inputs first (`finishPendingMaterialization`):
+  a hold join run over a lagging producer writes stale held values and replays at each of the producer's later slices.
+  The inline slice returns its outputs to `publishDatasetRows`, which announces them with the rows; outputs stepped on
+  later turns are announced like a sliced create's. Every other advance keeps its output current when it returns:
+  `advanceOnCommit` (a stream's tick and resume, `commitChunks`), `setDatasetLive` (a stream's end), filters, previews
+  and in-place replaces run the nodes touching their datasets to completion, a backlog node among them first, so a
+  stream's retention never trims rows a backlog node has not read. While a reload holds a dataset (`refillOpen`) the
+  stepper skips its nodes, and `RefillGuard` drops the backlog of the nodes its end replays (`dropBacklogOf`, the
+  dependents of the dataset's own topics); the reload's end replays them and re-arms the timer for the rest.
+  A node is in the backlog only while `IncrementalEngine::hasPendingWork` says so, so a path that runs it any other
+  way needs no bookkeeping; a scheduling pass (`DataProcessorService::scheduleActive`) adds every node it leaves
+  dirty, such as a reader in another dataset of a node it ran, but not a sliced create. A flush announces only the nodes that took new rows.
+- **Settled.** `materializationPending()` is true while a backlog node or a sliced create has work left; the
+  `awaitCompleteSeries` barrier finishes a topic's producer and everything upstream of it. `SessionManager` relays the
+  change as `derivedSettledChanged` and reads it as `derivedSettled()`. What waits for it: the progress row of a
+  completed load (`pj_app`'s `IngestProgressController`), `--exit-after-layout` (`LayoutExitWatch`), MCP `get_status`
+  (`derived_settled`) and `wait_for` (`until`), the browser filter probe, and the producer contract's filter check.
+- **Live datasets.** `setDatasetLive` passes a stream's state to `IncrementalEngine::setDatasetLive`: the shell
+  marks the dataset live on each ingest tick and `SessionManager::notifyStreamEnded` clears it, which writes the rows
+  a `join = "hold"` transform held back for the stream's other inputs.
 - **Failures.** After every scheduling pass, a transform whose node newly failed
   (`IncrementalEngine::nodeError`) is reported once through `setDiagnosticSink` (source
   "Data Processors", id = transform key) and again only after it recovered; `AppSession`
@@ -576,7 +690,8 @@ The optional settings store (SDK `SettingsStoreService` / `SettingsView`; host s
   slice; a preview create stays synchronous because its caller reads it right back. A
   created transform outlives the bridge: only an explicit `remove`, a session close or, for
   its own previews, the end of its plugin instance tears it down. `create_data_processor_v2`
-  refuses a time flag, typed outputs or `dataset_id`, naming the kind.
+  refuses a time flag, typed outputs, `dataset_id` (naming the kind), or any `language`
+  other than `"luau"`.
 - **`MarkersRuntimeHost`**: accepts only `kind=markers`; ids are namespaced
   `"<plugin>/<id>"`. `config` adds `computing` and `error` (older plugins ignore them).
   `create_data_processor_v2` takes WINDOW (inputs clipped; `config` reports `coverage_ns`)
@@ -616,7 +731,8 @@ generator (no dataset) binds on restore to the one loaded dataset whose catalog 
 every input (`CatalogModel::findScalarForMarkerKey`; a rule with no inputs binds only when
 exactly one dataset is loaded; otherwise a `generator-restore-failed` diagnostic). Transforms
 use the same splitter in `DataProcessorService::installTransform`, which rejects qualifiers
-naming two datasets. Config read-back echoes a transform input bare unless the bare name is
+naming two datasets and refuses a bare input that resolves in several datasets, suggesting the qualified forms its
+own resolver can reach. Config read-back echoes a transform input bare unless the bare name is
 ambiguous across datasets, then as `label:bare`; a generator input declared qualified, or whose bare name became
 ambiguous, is echoed under the bound dataset's current label when that form resolves back to it.
 On-demand recipes keep the qualified name as the script's alias; the session's resolver strips
@@ -624,6 +740,14 @@ it for a topic, its qualifier splitter for another node's output (`RecipeGraph::
 derived_objects "The on-demand pipeline"). An unqualified input binds on any dataset not merged away. A
 qualified input saved in a layout also records what it read (`topic`, or `upstream` for another
 node's output), so a generic layout binds on another recording while the name stays the alias.
+
+Views show the same label beside a series name several datasets share: `CatalogModel::sharedNameQualifier` gives the
+label of a scalar field whose `curveDisplayName` another listed dataset also has, and `curveDisplayName(descriptor,
+label)` (`CurveDisplayName.h`) writes "topic/field [label]". The qualifier drops a label's leading "[tag] " (a stream's
+"[stream] Dummy Streamer" reads "topic/field [Dummy Streamer]") only while no other listed label reads the same
+without its own tag: the engine keeps labels unique as a whole, so "[day 1] run.ulg" and "[day 2] run.ulg" keep theirs.
+That form is display only: no resolver parses it, and
+nothing persists it, since it changes as datasets load, go or are relabelled.
 
 ### Custom Topics delete policy
 
@@ -694,7 +818,8 @@ remove, or a history-exempt recipe or generator reading an output the delete rem
   non-UTF-8 ids or keys, and rejects a `declared_inputs` length mismatch. Publishing onto a
   topic describing another marker set fails and leaves it untouched. `removeGenerator`
   retires every topic whose owner metadata is the id. A streaming tick reports a topic as
-  changed when its newest timestamp, row count, retention floor or series generation moved.
+  changed when its newest timestamp, row count, retention floor or series generation moved; the stamps are kept with
+  no rule installed too, so a new rule's first tick compares against the rows its install run read.
 - **History.** `clearGenerators(RestoreIntent, keep)` retires each id once and, under
   `kHistory`, leaves exempt generators live. `unchangedGeneratorIds(wanted, intent,
   removed_upstream)` keeps an id only when every persistent binding equals the snapshot's on
@@ -759,15 +884,24 @@ the `ObjectStore` by UID cursor when no tap is active, and decodes through the t
 parser or the canonical codec (not `pj_scene3D`'s `resolveObject`: `pj_runtime` never
 depends on `pj_scene3D`). Each transform keeps its own stamp (plus
 `payload_stamp_shift`) and the store timestamp as entry time (derived_objects "TF", "The two
-clocks"). `pj_app` constructs it and calls the life-cycle hooks (`invalidateDataset`,
-`invalidateAll`, `beginReplacingLoad` / `commitReplacingLoad` / `abortReplacingLoad`,
-`publishTransforms`, `setLiveCacheWindow`); `datasetTransformsReady` tells docks to refresh.
+clocks"). `AppSession` owns it once the shell calls `enableTransforms()` (a build with 3D views
+does, at startup), hands it to the `SessionManager`, and rebuilds the anchor's tree after a
+merge. `SessionManager::publishDatasetRows` calls `publishTransforms` after announcing a dataset's rows, so every
+producer that publishes rows publishes its TF ("Producer contract"). `removeDatasetStorage` calls
+`invalidateDataset` for a removed dataset and `AppSession::mergeDatasets` for each consumed one; `pj_app` calls the other life-cycle hooks (`invalidateAll`, `beginReplacingLoad` / `commitReplacingLoad` / `abortReplacingLoad`,
+`setLiveCacheWindow`) and `publishTransforms` for a toolbox's write-surface TF; `datasetTransformsReady` tells docks
+to refresh.
 A dataset's buffer object never changes, only its state (cleared on invalidation, removal
 and merge; adopted in O(1) from staging on a reload commit), so no holder rebinds.
 `snapshot(dataset)` is O(1) and copy-free, the same object per revision while held, readable
-lock-free from any thread; while TF ingest is active a consumer takes new snapshots no
-faster than the brake rate. The 3D fixed-frame preference is not here
-(`pj_scene3d_widgets`' `FixedFrameMemory`).
+lock-free from any thread (internally calling `buffer->revision()` after `weak_ptr::lock()` as
+the synchronization barrier against an in-place tap write that observed `use_count() == 1`);
+while TF ingest is active a consumer takes new snapshots no faster than the brake rate.
+`TransformService` also owns per-dataset pause/resume routing (`pauseDataset`,
+`resumePausedDatasets`, `dropPausedTransforms`), with a `routing_generation` retry loop in
+`ingestTappedObject()` so concurrent tap writes are not lost across state transitions (calling
+`ingestFrameTransformsForDataset()` on a paused dataset drops TF tapped since pause began).
+The 3D fixed-frame preference is not here (`pj_scene3d_widgets`' `FixedFrameMemory`).
 
 ## Recording
 
@@ -869,8 +1003,8 @@ of the module: its files keep their own SPDX and copyright lines.
   `resume` again on later ticks, with a fresh context, until it returns a terminal result.
   Destroying the continuation is how the caller stops the work (an evaluation's handle is
   released). Two kinds defer: an object evaluation polling the host (`submitAndPoll`), and
-  `wait_for`, which watches one series for a sample newer than the latest at the call that
-  satisfies a comparison. It resolves the series once, then looks a few times a second,
+  `wait_for`, which either waits for `until="derived_settled"` or watches one series for a
+  sample newer than the latest at the call that satisfies a comparison. It resolves the series once, then looks a few times a second,
   however often it is resumed, at the samples past its cursor only: through the host's
   `scan_values` from that cursor when set, else through `read_window` or the whole read. A null
   sample is a NaN on every route, and never matches: the series tools (`read_series`, `wait_for`)
@@ -895,8 +1029,9 @@ of the module: its files keep their own SPDX and copyright lines.
 - `BrowserFetch.h` (browser only): downloads that bypass Qt's network backend
   ([TECHNICAL_NOTES.md](./TECHNICAL_NOTES.md) "Qt's browser network backend keeps every response body").
 - `UpdateChecker` asks the install's channel (`PJ_INSTALLATION`): `deb` runs
-  `apt-cache policy plotjuggler4`, `windows` runs `maintenancetool check-updates`, anything
-  else (and a fallback) asks GitHub's latest release; probes need `QT_CONFIG(process)`.
+  `apt-cache policy plotjuggler4`, `snap` runs `snap refresh --list`, `windows` runs
+  `maintenancetool check-updates`, anything else (and a fallback) asks GitHub's latest
+  release; probes need `QT_CONFIG(process)`.
   It emits at most one result signal and routes every failure to `checkFailed`, so the
   shell can stay silent at startup.
 - `TelemetryPing`: the payload is built in `TelemetryPing.cpp`; its privacy contract is
@@ -918,11 +1053,17 @@ of the module: its files keep their own SPDX and copyright lines.
 
 ## Known gaps
 
-- Only a new single-input transform's first replay is time-sliced; restores, edits, reload recomputes and multi-input
-  replays run to completion inside the call.
-- Transform inputs bind whole scalar topics: no binding to one column of a multi-column input.
-- Streaming pause: an in-flight push can strand a frame in the secondary store across the resume flush, and the
-  resume's catch-up `notifyIngest` lists scalar topics only, so an object-only flush gets no nudge.
+- Only a new single-input transform's first replay and a load's flush advance are time-sliced; restores, edits,
+  multi-input replays and the whole-dataset replays of a reload's end, a merge and an undo (`recomputeBatch`) run to
+  completion under one lock.
+- A load whose rows arrive out of time order regresses its readers and replays them, undeadlined, at each flush.
+- A multi-input node steps unbounded once its producers settled: a slow hold join over a long load still stalls the
+  GUI for its whole replay.
+- A stream's tick finishes a load's backlog but not a new transform's sliced first replay: the tick's retention can
+  trim input that replay has not read, which the engine records as a gap.
+- The settled state is session-wide: a completed load's progress row waits for every dataset's derived series,
+  another load's backlog included.
+- Streaming pause: an in-flight push can strand a frame in the pause buffer across the resume flush.
 - A lazy object fetch returning zero bytes counts as a failure (the SDK's push glue has no failure signal), so a
   legitimately empty payload (an empty `FrameTransforms` set) is reported lost.
 - A same-provider parser retype of a streaming topic to another builtin object type keeps the topic's original
@@ -937,6 +1078,8 @@ of the module: its files keep their own SPDX and copyright lines.
   than the `durable/` envelope removes it on its first load (it deletes every key it does not know).
 - `ActiveWidgetsMarker`: a crashed run's record whose pid was reused by a live process is hidden until that process
   ends.
+- A marker rule's brake run can repeat its last run's input when rows land between the tick that marked it stale and
+  the run's staging (the run already read them, the next tick reports them as moved); harmless, it costs one run.
 - `wait_for` sees only samples newer than its cursor: a late sample with an older stamp, or one retention drops between
   two looks, is missed.
 - `UsageCounters`: two app instances share `usage_counters.json` and the last writer wins, so one instance's counts

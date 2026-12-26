@@ -41,7 +41,6 @@
 #include "PresetController.h"
 #include "StreamingSourceManager.h"
 #include "mcp/McpServer.h"
-#include "pj_marketplace/qt_diagnostic_bridge.hpp"
 #include "pj_runtime/AppSession.h"
 #include "pj_runtime/CatalogModel.h"
 #include "pj_runtime/DataProcessorService.h"
@@ -50,6 +49,7 @@
 #include "pj_runtime/FeatureCatalogHost.h"
 #include "pj_runtime/PlaybackEngine.h"
 #include "pj_runtime/PluginRuntimeCatalog.h"
+#include "pj_runtime/QtDiagnosticBridge.h"
 #include "pj_runtime/SessionManager.h"
 #include "pj_runtime/Time.h"
 #include "pj_runtime/XmlCdata.h"
@@ -718,6 +718,7 @@ void McpServer::getStatus(const json&, const Caller& caller, Reply reply) {
           {"agent", caller.owner.toStdString()},
           {"agent_tabs", tab_ids},
           {"focused", QApplication::activeWindow() != nullptr},
+          {"derived_settled", manager.derivedSettled()},
           {"rendering", renderingStatus()},
           {"user_dialog", modal != nullptr ? json(shownTitle(*modal)) : json()}}));
 }
@@ -1033,7 +1034,7 @@ void McpServer::followStream(quint64 job, DatasetId id) {
         if (!failure.isEmpty()) {
           finishJob(job, fail("the stream failed: " + failure.toStdString()));
         } else if (*killed) {
-          finishJob(job, fail("the stream was stopped; its data stays loaded"));
+          finishJob(job, fail("the stream was stopped; its published data stays loaded"));
         } else {
           finishJob(job, ok({{"stopped", id}, {"note", "the stream ended; its data stays loaded"}}));
         }
@@ -1046,7 +1047,11 @@ void McpServer::stopStream(const json& args, const Caller&, Reply reply) {
     reply(fail("no live stream matches (get_status marks live ones with stream)"));
     return;
   }
-  reply(ok({{"stopped", id}, {"note", "its data stays loaded; unload_file removes it"}}));
+  reply(
+      ok({{"stopped", id},
+          {"note",
+           "its published data stays loaded (rows held back by a pause are dropped); "
+           "unload_file removes it"}}));
 }
 
 void McpServer::exportSeries(const json& args, const Caller& caller, Reply reply) {
@@ -1172,21 +1177,12 @@ void McpServer::addScriptSeries(const json& args, const Caller& caller, Reply re
     reply(fail(columns.error()));
     return;
   }
-  // Inputs are joined on equal timestamps: refuse a join that would compute nothing.
   std::vector<int64_t> shared = columns->front().stamps;
   for (const Column& column : *columns) {
     std::vector<int64_t> next;
     std::set_intersection(
         shared.begin(), shared.end(), column.stamps.begin(), column.stamps.end(), std::back_inserter(next));
     shared = std::move(next);
-  }
-  if (shared.empty()) {
-    std::string why = "these inputs share no timestamps, so the series would have 0 points:";
-    for (const Column& column : *columns) {
-      why += " " + column.path + " (" + std::to_string(column.stamps.size()) + " samples)";
-    }
-    reply(fail(why + ". Use inputs from one message, or resample one of them first."));
-    return;
   }
   std::vector<std::string> input_names;
   for (const Column& column : *columns) {
@@ -1214,9 +1210,39 @@ void McpServer::addScriptSeries(const json& args, const Caller& caller, Reply re
              transform_id + "\"\nreturn agent_class\n";
   }
   SessionManager& manager = window_.appSession().sessionManager();
+  const std::string params = args.value("params", json::object()).dump();
+  // Refuse a join that would compute nothing. Inputs are joined on equal timestamps unless the class declares
+  // join = "hold": then every sample of the clock input (the first unless the class sets clock_input) from the other
+  // inputs' first samples on can yield a row, so only inputs that share no timestamp can come out empty. A script that
+  // does not load, or names a clock input it does not have, is left to upsertTransform, which reports why.
+  if (shared.empty()) {
+    const auto hold_clock = manager.dataProcessorService().transformHoldClock(script, transform_id, params);
+    const std::size_t clock_index = hold_clock.has_value() ? hold_clock->value_or(0) : 0;
+    if (hold_clock.has_value() && clock_index < columns->size()) {
+      const bool hold = hold_clock->has_value();
+      const Column& clock = (*columns)[clock_index];
+      const bool some_row =
+          hold && !clock.stamps.empty() && std::all_of(columns->begin(), columns->end(), [&](const Column& c) {
+            return !c.stamps.empty() && c.stamps.front() <= clock.stamps.back();
+          });
+      if (!some_row) {
+        std::string why =
+            hold ? clock.path + " ends before another input has a sample" : "these inputs share no timestamps";
+        why += ", so the series would have 0 points:";
+        for (const Column& column : *columns) {
+          why += " " + column.path + " (" + std::to_string(column.stamps.size()) + " samples)";
+        }
+        reply(fail(
+            why + (hold ? ". join = \"hold\" reads every other input at its newest sample at or before the clock "
+                          "input's time."
+                        : ". Use inputs from one message, or declare join = \"hold\" on the class: every other "
+                          "input is then read at its newest sample at or before the first input's time.")));
+        return;
+      }
+    }
+  }
   auto created = manager.dataProcessorService().upsertTransform(
-      caller.owner.toStdString(), transform_id, input_names, outputs, script,
-      args.value("params", json::object()).dump(),
+      caller.owner.toStdString(), transform_id, input_names, outputs, script, params,
       /*ephemeral=*/false, /*input_column_index=*/0, /*history_exempt=*/true);
   if (!created.has_value()) {
     reply(fail(created.error()));

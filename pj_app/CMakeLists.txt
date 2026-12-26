@@ -65,6 +65,8 @@ add_library(pj_app_shell OBJECT
     src/LayoutXml.h
     src/LayoutImportBatch.cpp
     src/LayoutImportBatch.h
+    src/LayoutRestoreSession.cpp
+    src/LayoutRestoreSession.h
     src/IngestProgressController.cpp
     src/IngestProgressController.h
     src/SeriesProgressController.cpp
@@ -83,6 +85,8 @@ add_library(pj_app_shell OBJECT
     src/KeySequence.h
     src/DebugMode.cpp
     src/DebugMode.h
+    src/RuntimeAudit.cpp
+    src/RuntimeAudit.h
     src/PreferencesDialog.cpp
     src/PreferencesDialog.h
     src/PreferencesDialog.ui
@@ -121,12 +125,21 @@ add_library(pj_app_shell OBJECT
     src/ui/BatchLoadDialog.cpp
     src/ui/BatchLoadDialog.h
     src/ui/BatchLoadDialog.ui
+    src/ui/LoaderChoiceDialog.cpp
+    src/ui/LoaderChoiceDialog.h
+    src/ui/LoaderChoiceDialog.ui
     src/ui/LayoutDatasetDialog.cpp
     src/ui/LayoutDatasetDialog.h
     src/ui/LayoutDatasetDialog.ui
     src/ui/McpJobsDialog.cpp
     src/ui/McpJobsDialog.h
     src/ui/McpJobsDialog.ui
+    src/ui/PlotConfigPanel.cpp
+    src/ui/PlotConfigPanel.h
+    src/ui/PlotConfigPanel.ui
+    src/ui/StateTransitionsConfigPanel.cpp
+    src/ui/StateTransitionsConfigPanel.h
+    src/ui/StateTransitionsConfigPanel.ui
     src/ui/TimelineWidget.cpp
     src/ui/TimelineWidget.h
     src/ui/TimelineWidget.ui
@@ -180,11 +193,7 @@ if(EMSCRIPTEN)
     target_sources(pj_app_shell PRIVATE
         src/BrowserPickedFile.cpp
         src/BrowserPickedFile.h)
-    # DiagnosticHistory consumes this QObject bridge, normally supplied by the
-    # marketplace library that is intentionally absent in a static web build.
-    target_sources(pj_app_shell PRIVATE
-        ${CMAKE_SOURCE_DIR}/pj_marketplace/src/core/QtDiagnosticBridge.cpp
-        ${CMAKE_SOURCE_DIR}/pj_marketplace/include/pj_marketplace/qt_diagnostic_bridge.hpp)
+    # A static web build has no marketplace library, but its headers stay includable.
     target_include_directories(pj_app_shell PRIVATE
         ${CMAKE_SOURCE_DIR}/pj_marketplace/include)
 
@@ -393,6 +402,8 @@ endif()
 
 if(PJ_BUILD_TESTS)
     find_package(GTest REQUIRED)
+    # pj_test_audit.h, for the test mains of the standalone suites below.
+    include_directories("${PJ_TEST_MAINS_DIR}")
 
     # Qt-only helpers, compiled without the shell's dependency closure. No WARNINGS: not every test here builds
     # under -Werror.
@@ -409,6 +420,7 @@ if(PJ_BUILD_TESTS)
             tests/key_sequence_watcher_test.cpp
             tests/raster_ipc_protocol_test.cpp
             tests/raster_key_map_test.cpp
+            tests/runtime_audit_test.cpp
             src/BrowserFileStore.cpp
             src/BrowserFileStore.h
             src/BundledFont.cpp
@@ -421,6 +433,8 @@ if(PJ_BUILD_TESTS)
             src/FanoutConfig.cpp
             src/LayoutXml.cpp
             src/LayoutXml.h
+            src/RuntimeAudit.cpp
+            src/RuntimeAudit.h
             src/KeySequence.cpp
             src/RasterKeyMap.cpp
         LIBS Qt6::Widgets Qt6::Xml
@@ -543,11 +557,24 @@ if(PJ_BUILD_TESTS)
     if(DEFINED PJ_WARNING_FLAGS)
         target_compile_options(mock_layout_stream_plugin PRIVATE ${PJ_WARNING_FLAGS})
     endif()
-    list(APPEND PJ_APP_GUI_TEST_SOURCES
-        tests/streaming_preset_test.cpp)
-    set_source_files_properties(tests/streaming_preset_test.cpp PROPERTIES
+    # operation_driver_test: the seeded operation driver, random sequences of agent (MCP) and user operations with the
+    # runtime audits on and checks that need no expected value.
+    list(APPEND PJ_APP_GUI_TEST_SOURCES tests/streaming_preset_test.cpp)
+    if(NOT EMSCRIPTEN)  # it drives the MCP server over loopback HTTP
+        list(APPEND PJ_APP_GUI_TEST_SOURCES tests/operation_driver_test.cpp)
+    endif()
+    set_source_files_properties(tests/streaming_preset_test.cpp tests/operation_driver_test.cpp PROPERTIES
         COMPILE_DEFINITIONS
         "PJ_MOCK_FILE_SOURCE_PLUGIN_PATH=\"$<TARGET_FILE:mock_file_source_plugin>\";PJ_MOCK_LAYOUT_STREAM_PLUGIN_PATH=\"$<TARGET_FILE:mock_layout_stream_plugin>\"")
+
+    # Every producer publishes its rows before its terminal, and nothing for a removed dataset. Desktop only: the
+    # mock parser plugin is a shared library.
+    if(NOT EMSCRIPTEN)
+        list(APPEND PJ_APP_GUI_TEST_SOURCES tests/producer_conformance_test.cpp)
+        set_source_files_properties(tests/producer_conformance_test.cpp PROPERTIES
+            COMPILE_DEFINITIONS
+            "PJ_MOCK_LAYOUT_STREAM_PLUGIN_PATH=\"$<TARGET_FILE:mock_layout_stream_plugin>\";PJ_RUNTIME_HOST_OBJECT_PARSER_PATH=\"$<TARGET_FILE:runtime_host_object_parser_plugin>\"")
+    endif()
 
     # An interactive stream start that does not launch (dialog cancelled, plugin
     # contract violation, refused configuration, failed start) leaves no dataset
@@ -693,9 +720,26 @@ if(PJ_BUILD_TESTS)
     list(APPEND PJ_APP_GUI_TEST_SOURCES
         tests/main_window_log_panel_test.cpp)
 
+    # Every widget family's saved state: the same bytes after a restart, after showing docks never shown, and over
+    # degenerate data (no rows, one sample, a constant). Uses the in-process plugin of pj_custom_widgets.
+    list(APPEND PJ_APP_GUI_TEST_SOURCES
+        tests/saved_state_families_test.cpp)
+
+    # "Remove all Datasets" is a restart: a drop waiting for the removed data does not bind to the next data.
+    list(APPEND PJ_APP_GUI_TEST_SOURCES
+        tests/main_window_remove_all_test.cpp)
+
+    # The plot and State Transitions right-panel pages: which page a dock shows, what it binds, width/style as edits.
+    list(APPEND PJ_APP_GUI_TEST_SOURCES
+        tests/right_panel_pages_test.cpp)
+
     # The 2D scene panel's layer rows carry each layer's warning from the start.
     list(APPEND PJ_APP_GUI_TEST_SOURCES
         tests/scene2d_config_panel_test.cpp)
+
+    # The focused scene's side-panel page lists its layers in draw order, whatever path changed them.
+    list(APPEND PJ_APP_GUI_TEST_SOURCES
+        tests/main_window_scene_panel_test.cpp)
 
     # The 3D scene panel's Settings area follows the last row clicked, a robot model row included.
     if(TARGET pj_scene3d_widgets)
@@ -713,6 +757,10 @@ if(PJ_BUILD_TESTS)
     # which ship hidden outside --debug-mode, so the button follows them.
     list(APPEND PJ_APP_GUI_TEST_SOURCES
         tests/preferences_reset_button_test.cpp)
+
+    # The "Streaming memory" preference reaches the running StreamingSourceManager on OK, and the next launch.
+    list(APPEND PJ_APP_GUI_TEST_SOURCES
+        tests/preferences_streaming_memory_test.cpp)
 
     # A plugin folder that no longer exists stays listed, in a grey that reads in both themes.
     list(APPEND PJ_APP_GUI_TEST_SOURCES
@@ -817,6 +865,8 @@ if(PJ_BUILD_TESTS)
     #            true, batch true only at batch finish — never mid-import).
     list(APPEND PJ_APP_GUI_TEST_SOURCES
         tests/main_window_layout_settle_test.cpp)
+    #   session — LayoutRestoreSession: its transition table, and one settle per load.
+    list(APPEND PJ_APP_GUI_TEST_SOURCES tests/layout_restore_session_test.cpp)
     #   e2e    — live cross-repo test: real plugin DSOs from $MCAP_CLOUD_E2E_EXTENSIONS, a live server at
     #            $MCAP_CLOUD_E2E_URL, descriptor vectors from $MCAP_CLOUD_E2E_VECTORS. SKIPs without that env;
     #            the e2e-layout-import.sh harness provides it and treats SKIP as failure.
@@ -1070,6 +1120,9 @@ if(PJ_BUILD_TESTS)
     # $<TARGET_FILE:...> in a compile definition creates no build-order dependency.
     add_dependencies(pj_app_gui_tests custom_topics_editor_fixture_plugin
                      mock_file_source_plugin mock_layout_stream_plugin dialog_probe_source_plugin)
+    if(NOT EMSCRIPTEN)
+        add_dependencies(pj_app_gui_tests runtime_host_object_parser_plugin)
+    endif()
     # on_demand_test_utils.h: the fake script run and clouds shared with pj_runtime's tests.
     # preset_controller_test serves canned responses with pj_runtime's loopback test server.
     target_include_directories(pj_app_gui_tests PRIVATE ${CMAKE_SOURCE_DIR}/pj_runtime/tests)

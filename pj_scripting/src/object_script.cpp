@@ -20,6 +20,7 @@
 #include "lua.h"
 #include "luacode.h"
 #include "lualib.h"
+#include "luau_int64.h"
 #include "luau_sandbox_state.h"
 #include "object_binder.h"
 #include "pj_base/builtin/field_table_registry.hpp"
@@ -136,8 +137,9 @@ void installPj(lua_State* L, Run& run) {
   lua_createtable(L, 0, 6);
   detail::setFunctions(L, {{"unavailable", lUnavailable}});
   detail::installBuilders(L);
-  lua_createtable(L, 0, 2);
+  lua_createtable(L, 0, 3);
   detail::setFunctions(L, {{"lookup", lTfLookup}, {"frames", lTfFrames}}, &run);
+  detail::installTfBuilder(L);
   lua_createtable(L, 0, 1);
   detail::setFunctions(L, {{"__index", lTfIndex}}, &run);
   lua_setmetatable(L, -2);

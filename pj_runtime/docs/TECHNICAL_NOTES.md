@@ -80,3 +80,37 @@ code works is in [ARCHITECTURE.md](./ARCHITECTURE.md).
   each unfinished slice starts again (every `start()` registers the timer, which arms the native one).
 - **Re-test** when the browser build moves Qt off the main thread, or a browser changes its nested-timer clamping; the
   single-shot form can go once `sendTimerEvents` re-arms after any activation (still unchanged on Qt's `dev` branch).
+
+## A load's flush advance
+
+- **Observed (i7-13700H, Linux, Release, cores 0-9; `FilterFlushCostBench`, an uncommitted harness):** a worker writes
+  100 float64 topics through a `DataWriter`, commits every 250 ms and posts `updateIngest` to the GUI thread, as
+  `FileLoader` does; N eager filters (catalogue `moving_average` and `derivative`, alternating) read the topics. With
+  the advance run whole inside `publishDatasetRows`, the GUI stalled 0.45 s per flush (100 x 1e5 rows, N=10), 2.2 s
+  (N=50) and 2.4 s (100 x 1e6, N=50), and the 1e6 load took 54.6 s against 5.5 s with no filter.
+- **Tried, sliced with back-to-back 8 ms ticks:** each flush cost 8.2-8.6 ms and the worst stall was 16-18 ms, but
+  the 1e6 load still took 49.9 s (plus 3.3 s to settle). The ticks held the engine lock almost all the time and the
+  writer, which takes it for every builder it fits (`DataWriter::getOrCreateBuilder`, once per topic per chunk),
+  waited behind every one of them.
+- **What the code does:** while an ingest is active the ticks are `kMaterializationWriterGap` apart. Measured: worst
+  stall 8.3 ms (1e5, N=10 and N=50) and 9.5 ms (1e6, N=50); the loads took 0.79 s, 0.82 s and 10.2 s, then the
+  filters settled in 0.55 s, 4.5 s and 42.3 s. Time to settled is unchanged (52.5 s against 54.6 s): the filters'
+  work is the same, it now runs beside the load and after it instead of in front of it.
+- **Re-test** when the writer stops locking the engine per builder, or the incremental engine moves off the GUI
+  thread; with either, the gap may go.
+
+## Staging a marker rule's inputs
+
+- **Observed (i7-13700H, Linux, Release, cores 0-9; `FilterFlushCostBench`, the uncommitted harness of the entry
+  above):** 5 threshold marker rules over its file load of 100 float64 topics x 1e6 rows. `readResolvedSeries` copied each input through
+  `SeriesCursor::forEach`: about 70 ns per sample, all of it per-sample overhead in the cursor (perf: the value decoded
+  twice, a heap step per sample, a whole extra `SeriesReader::size()` pass to reserve). One staging took up to 75 ms;
+  the GUI thread stalled up to 316 ms per brake pass and spent 2.9 s of the load staging, and the load took 7.9 s
+  against 5.5 s without rules, because the copy holds the engine lock the writer needs.
+- **What the code does:** `readResolvedSeries` copies with `SeriesCursor::forEachRun`, one bulk decode per run of one
+  chunk. Same load, three runs: one staging 14-16 ms, worst stall 56-61 ms, 0.66 s of GUI time, the load 5.8-5.9 s.
+  100 x 1e5 rows: worst stall 35.7 ms before, 5.3 ms after.
+- **Not tried:** staging only the rows appended since the last run (`SeriesReader::seriesGeneration`), which would
+  take a growing load's staging near zero at the cost of a cached copy per input.
+- **Re-test** when rules over long series still stall a load, or the remaining copy shows in a profile; finely
+  interleaved chunks (out-of-order ingest) make runs of about one sample, where the run reader is no faster.

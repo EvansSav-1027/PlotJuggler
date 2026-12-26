@@ -16,6 +16,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -51,7 +52,6 @@
 #include "pj_datastore/engine.hpp"
 #include "pj_datastore/reader.hpp"
 #include "pj_datastore/topic_storage.hpp"
-#include "pj_marketplace/qt_diagnostic_bridge.hpp"
 #include "pj_plugins/sdk/object_ingest_policy.hpp"
 #include "pj_runtime/AppSession.h"
 #include "pj_runtime/CatalogModel.h"
@@ -59,9 +59,11 @@
 #include "pj_runtime/ExtensionCatalogService.h"
 #include "pj_runtime/PlaybackEngine.h"
 #include "pj_runtime/PluginSettingsKeys.h"
+#include "pj_runtime/QtDiagnosticBridge.h"
 #include "pj_runtime/SessionManager.h"
 #include "pj_widgets/MessageBox.h"
 #include "support/filepath_echo_source.h"
+#include "support/loader_probe_sources.h"
 #include "support/loader_test_support.h"
 #include "support/modal_answerer.h"
 using namespace Qt::StringLiterals;
@@ -80,8 +82,20 @@ using namespace Qt::StringLiterals;
 
 namespace {
 
-// Long enough for FileLoader's throttled flush to run.
-constexpr auto kPastFlushInterval = PJ::kFileLoadFlushInterval + std::chrono::milliseconds(50);
+using pj_app_test::fanoutProbeControlCallsOffMain;
+using pj_app_test::fanoutProbeServiceLookups;
+using pj_app_test::fanoutProbeSlotCalls;
+using pj_app_test::fanoutProbeStartedSuffixes;
+using pj_app_test::fanoutProbeVtable;
+using pj_app_test::joinFanoutProbeCalls;
+using pj_app_test::kPastFlushInterval;
+using pj_app_test::releaseFanoutProbeCancelEntry;
+using pj_app_test::releaseFanoutProbeProgressStep;
+using pj_app_test::reloadProbeParked;
+using pj_app_test::reloadProbeVtable;
+using pj_app_test::resetFanoutProbe;
+using pj_app_test::resetReloadProbe;
+using pj_app_test::staticSourceVtable;
 
 // Reads a probe file's newline-separated markers (see dialog_probe_source.cpp / msgbox_mock_source.cpp), skipping
 // blank lines; empty when the file is missing.
@@ -119,341 +133,6 @@ const PJ_data_source_vtable_t* decoyWithIdEqualToMockDisplayName(const PJ_data_s
   decoy.manifest_json =
       R"({"id":"Mock File Source","name":"Manifest Tier Decoy","version":"1.0.0","file_extensions":[".mock"]})";
   return &decoy;
-}
-
-// In-process DataSource that puts fan-out cancellation at an exact point: entry 1 has completed, entry 2 has
-// appended one row, entry 3 has not started. Living in this executable makes the GUI/worker handoff a
-// condition-variable rendezvous instead of a timing-dependent plugin delay.
-struct FanoutProbeCall {
-  std::string slot;
-  std::string suffix;
-  std::thread::id thread;
-};
-
-struct FanoutProbeState {
-  std::mutex mutex;
-  std::condition_variable release_cv;
-  bool release_cancel_entry = false;
-  int released_progress_step = 0;
-  std::thread::id main_thread;
-  std::vector<FanoutProbeCall> calls;
-};
-
-FanoutProbeState& fanoutProbeState() {
-  static FanoutProbeState state;
-  return state;
-}
-
-void resetFanoutProbe() {
-  FanoutProbeState& state = fanoutProbeState();
-  const std::lock_guard lock(state.mutex);
-  state.release_cancel_entry = false;
-  state.released_progress_step = 0;
-  state.main_thread = std::this_thread::get_id();
-  state.calls.clear();
-}
-
-void recordFanoutProbeCall(std::string slot, std::string suffix = {}) {
-  FanoutProbeState& state = fanoutProbeState();
-  const std::lock_guard lock(state.mutex);
-  state.calls.push_back(
-      FanoutProbeCall{.slot = std::move(slot), .suffix = std::move(suffix), .thread = std::this_thread::get_id()});
-}
-
-void releaseFanoutProbeCancelEntry() {
-  FanoutProbeState& state = fanoutProbeState();
-  {
-    const std::lock_guard lock(state.mutex);
-    state.release_cancel_entry = true;
-  }
-  state.release_cv.notify_all();
-}
-
-// Consume-once: the entry that observes the release takes it, so a fan-out with several "cancel" entries parks at
-// each one instead of running the rest past a latch an earlier entry opened.
-bool waitForFanoutProbeCancelRelease() {
-  FanoutProbeState& state = fanoutProbeState();
-  std::unique_lock lock(state.mutex);
-  if (!state.release_cv.wait_for(lock, std::chrono::seconds(5), [&state]() { return state.release_cancel_entry; })) {
-    return false;
-  }
-  state.release_cancel_entry = false;
-  return true;
-}
-
-void releaseFanoutProbeProgressStep(int step) {
-  FanoutProbeState& state = fanoutProbeState();
-  {
-    const std::lock_guard lock(state.mutex);
-    state.released_progress_step = std::max(state.released_progress_step, step);
-  }
-  state.release_cv.notify_all();
-}
-
-bool waitForFanoutProbeProgressStep(int step) {
-  FanoutProbeState& state = fanoutProbeState();
-  std::unique_lock lock(state.mutex);
-  return state.release_cv.wait_for(
-      lock, std::chrono::seconds(5), [&state, step]() { return state.released_progress_step >= step; });
-}
-
-std::vector<std::string> fanoutProbeStartedSuffixes() {
-  FanoutProbeState& state = fanoutProbeState();
-  const std::lock_guard lock(state.mutex);
-  std::vector<std::string> out;
-  for (const FanoutProbeCall& call : state.calls) {
-    if (call.slot == "start") {
-      out.push_back(call.suffix);
-    }
-  }
-  return out;
-}
-
-std::vector<std::string> fanoutProbeControlCallsOffMain() {
-  FanoutProbeState& state = fanoutProbeState();
-  const std::lock_guard lock(state.mutex);
-  std::vector<std::string> out;
-  for (const FanoutProbeCall& call : state.calls) {
-    // start() is excluded (a finite import's start() blocks, so it runs on the worker); the other control slots are
-    // main-thread in the SDK.
-    if (call.slot == "start" || call.thread == state.main_thread) {
-      continue;
-    }
-    out.push_back(call.suffix.empty() ? call.slot : call.slot + ':' + call.suffix);
-  }
-  return out;
-}
-
-// The suffix of every probe call in `slot`, in call order.
-std::vector<std::string> fanoutProbeSlotCalls(const std::string& slot) {
-  FanoutProbeState& state = fanoutProbeState();
-  const std::lock_guard lock(state.mutex);
-  std::vector<std::string> out;
-  for (const FanoutProbeCall& call : state.calls) {
-    if (call.slot == slot) {
-      out.push_back(call.suffix);
-    }
-  }
-  return out;
-}
-
-// "<where>:<ok|missing>" per services() lookup the probe made, in call order.
-std::vector<std::string> fanoutProbeServiceLookups() {
-  return fanoutProbeSlotCalls("services");
-}
-
-std::string joinFanoutProbeCalls(const std::vector<std::string>& calls) {
-  std::string out;
-  for (const std::string& call : calls) {
-    if (!out.empty()) {
-      out += ", ";
-    }
-    out += call;
-  }
-  return out;
-}
-
-std::string fanoutProbeSuffix(std::string_view config) {
-  const QJsonDocument document =
-      QJsonDocument::fromJson(QByteArray(config.data(), static_cast<qsizetype>(config.size())));
-  return document.isObject() ? document.object().value(u"display_suffix"_s).toString().toStdString() : std::string{};
-}
-
-class FanoutProbeSource final : public PJ::DataSourcePluginBase {
- public:
-  FanoutProbeSource() {
-    recordFanoutProbeCall("create");
-  }
-
-  ~FanoutProbeSource() override {
-    recordFanoutProbeCall("destroy", suffix_);
-    if (suffix_ == "services") {
-      recordServicesLookup("destroy");
-      (void)runtimeHost().isStopRequested();
-    }
-    if (suffix_ == "destroy-progress") {
-      (void)runtimeHost().progressStart("fanout-probe:destroyed", 1, false);
-    }
-  }
-
-  uint64_t capabilities() const override {
-    recordFanoutProbeCall("capabilities", suffix_);
-    return PJ::kCapabilityFiniteImport | PJ::kCapabilityDirectIngest;
-  }
-
-  PJ::Status bind(PJ::sdk::ServiceRegistry services) override {
-    recordFanoutProbeCall("bind", suffix_);
-    return PJ::DataSourcePluginBase::bind(services);
-  }
-
-  std::string saveConfig() const override {
-    recordFanoutProbeCall("save_config", suffix_);
-    return config_;
-  }
-
-  PJ::Status loadConfig(std::string_view config_json) override {
-    config_.assign(config_json);
-    suffix_ = fanoutProbeSuffix(config_json);
-    recordFanoutProbeCall("load_config", suffix_);
-    if (suffix_ == "settings") {
-      useSettingsStore();
-    }
-    return PJ::okStatus();
-  }
-
-  PJ::Status start() override {
-    recordFanoutProbeCall("start", suffix_);
-    state_ = PJ::DataSourceState::kStarting;
-    runtimeHost().notifyState(state_);
-
-    const auto fail = [this](std::string reason) -> PJ::Status {
-      runtimeHost().progressFinish();
-      state_ = PJ::DataSourceState::kFailed;
-      runtimeHost().notifyState(state_);
-      return PJ::unexpected(std::move(reason));
-    };
-
-    // "nostart" never announces a start: progress_start and progress_update are independent ABI slots and the host
-    // synthesizes no start, so this is a real producer shape the host must survive.
-    const std::string title = "fanout-probe:" + suffix_;
-    if (suffix_ != "nostart") {
-      if (auto status = runtimeHost().progressStart(title, 3, true); !status) {
-        return fail(status.error());
-      }
-    }
-
-    // "services" looks a host service up once the test has seen the import begin, and again from the destructor, which
-    // also reads through the runtime host. "destroy-progress" starts a progress report from its destructor.
-    if (suffix_ == "services") {
-      if (!waitForFanoutProbeProgressStep(1)) {
-        return fail("timed out waiting for the services rendezvous");
-      }
-      recordServicesLookup("start");
-    }
-
-    // Unlike the mock source's fail_start option, this failure happens after progressStart, so FileLoader has already
-    // minted an ingest token that must end with kFailed.
-    if (suffix_ == "fail") {
-      runtimeHost().reportMessage(PJ::DataSourceMessageLevel::kError, "probe error");
-      return fail("configured failure after progress start");
-    }
-
-    // "warn" reports an info and a warning, then imports normally.
-    if (suffix_ == "warn") {
-      runtimeHost().reportMessage(PJ::DataSourceMessageLevel::kInfo, "probe info");
-      runtimeHost().reportMessage(PJ::DataSourceMessageLevel::kWarning, "probe warning");
-    }
-
-    auto topic = writeHost().ensureTopic("fanout_probe/value");
-    if (!topic) {
-      return fail(topic.error());
-    }
-    // "empty" registers its topic, writes no row and still reports success.
-    if (suffix_ == "empty") {
-      runtimeHost().progressFinish();
-      state_ = PJ::DataSourceState::kStopped;
-      runtimeHost().notifyState(state_);
-      runtimeHost().requestStop(PJ::DataSourceState::kStopped, "import complete");
-      return PJ::okStatus();
-    }
-    const auto append = [this, &topic](uint64_t index) -> PJ::Status {
-      return writeHost().appendRecord(
-          *topic, PJ::Timestamp{static_cast<int64_t>(index * 100)},
-          {{.name = "value", .value = static_cast<double>(index)}});
-    };
-
-    // "cancel-empty" parks like "cancel", before writing any row.
-    if (suffix_ == "cancel" || suffix_ == "cancel-empty") {
-      if (suffix_ == "cancel") {
-        if (auto status = append(1); !status) {
-          return fail(status.error());
-        }
-      }
-      if (!waitForFanoutProbeCancelRelease()) {
-        return fail("timed out waiting for the GUI cancellation rendezvous");
-      }
-      // Match real finite-import plugins: cancellation is reported as a failed start after the host's progress callback
-      // returns false. FileLoader must check its cancellation mode before classifying that status as a plugin
-      // failure.
-      if (!runtimeHost().progressUpdate(1)) {
-        return fail("cancelled via progress");
-      }
-      return fail("the host did not deliver the requested cancellation");
-    }
-
-    for (uint64_t index = 1; index <= 3; ++index) {
-      if ((suffix_ == "progressive" || suffix_ == "nostart") &&
-          !waitForFanoutProbeProgressStep(static_cast<int>(index))) {
-        return fail("timed out waiting for the progressive flush rendezvous");
-      }
-      if (auto status = append(index); !status) {
-        return fail(status.error());
-      }
-      if (!runtimeHost().progressUpdate(index)) {
-        return fail("cancelled via progress");
-      }
-    }
-
-    runtimeHost().progressFinish();
-    state_ = PJ::DataSourceState::kStopped;
-    runtimeHost().notifyState(state_);
-    runtimeHost().requestStop(PJ::DataSourceState::kStopped, "import complete");
-    return PJ::okStatus();
-  }
-
-  void stop() override {
-    recordFanoutProbeCall("stop", suffix_);
-    state_ = PJ::DataSourceState::kStopped;
-  }
-
-  PJ::DataSourceState currentState() const override {
-    return state_;
-  }
-
- private:
-  void recordServicesLookup(const std::string& where) const {
-    const bool found = services().get<PJ::sdk::SourceWriteHostService>().has_value();
-    recordFanoutProbeCall("services", where + (found ? ":ok" : ":missing"));
-  }
-
-  // One "settings" call: "unbound" without a pj.settings.v1 store, else "stored" or "failed" for storing
-  // "loaded_<n>", n counting this process's earlier "settings" calls, so every instance writes its own key.
-  void useSettingsStore() const {
-    const auto store = services().get<PJ::sdk::SettingsStoreService>();
-    if (!store.has_value()) {
-      recordFanoutProbeCall("settings", "unbound");
-      return;
-    }
-    const std::string key = "loaded_" + std::to_string(fanoutProbeSlotCalls("settings").size());
-    recordFanoutProbeCall("settings", store->setValue(key, "yes") ? "stored" : "failed");
-  }
-
-  std::string config_ = "{}";
-  std::string suffix_;
-  PJ::DataSourceState state_ = PJ::DataSourceState::kIdle;
-};
-
-// One static vtable per in-process test source: registerStaticDataSource keeps a non-owning pointer for the catalog
-// lifetime, and the create hook must be a capture-less noexcept factory. One manifest per Source type: the first
-// call's manifest wins (each wrapper below passes a single literal).
-template <typename Source>
-const PJ_data_source_vtable_t* staticSourceVtable(const char* manifest_json) {
-  static const PJ_data_source_vtable_t* vtable = PJ::DataSourcePluginBase::vtableWithCreate(
-      []() noexcept -> void* {
-        try {
-          return new Source();
-        } catch (...) {
-          return nullptr;
-        }
-      },
-      manifest_json);
-  return vtable;
-}
-
-const PJ_data_source_vtable_t* fanoutProbeVtable() {
-  return staticSourceVtable<FanoutProbeSource>(
-      R"({"id":"fanout-probe-source","name":"Fanout Probe Source","version":"1.0.0",)"
-      R"("file_extensions":[".fanoutprobe"]})");
 }
 
 // A source whose loadConfig REJECTS one specific preset (marker "poison") but accepts everything else. Separates the
@@ -509,185 +188,6 @@ const PJ_data_source_vtable_t* rejectingPresetVtable() {
   return staticSourceVtable<RejectingPresetSource>(
       R"({"id":"rejecting-preset-source","name":"Rejecting Preset Source","version":"1.0.0",)"
       R"("file_extensions":[".cfgreject"]})");
-}
-
-// In-process DataSource whose CONTENT comes from its config and which can park the worker after writing and flushing
-// it. Telling a transactional rollback from a commit needs both: a replacement that differs from what it replaced
-// (identical rows read the same either way) and a shutdown that lands while the replacement is genuinely mid-flight.
-struct ReloadProbeState {
-  std::mutex mutex;
-  bool parked = false;
-};
-
-ReloadProbeState& reloadProbeState() {
-  static ReloadProbeState state;
-  return state;
-}
-
-void resetReloadProbe() {
-  ReloadProbeState& state = reloadProbeState();
-  const std::lock_guard lock(state.mutex);
-  state.parked = false;
-}
-
-// True once the probe has written its rows and is waiting for a stop request.
-bool reloadProbeParked() {
-  ReloadProbeState& state = reloadProbeState();
-  const std::lock_guard lock(state.mutex);
-  return state.parked;
-}
-
-class ReloadProbeSource final : public PJ::DataSourcePluginBase {
- public:
-  uint64_t capabilities() const override {
-    return PJ::kCapabilityFiniteImport | PJ::kCapabilityDirectIngest;
-  }
-
-  std::string saveConfig() const override {
-    return config_;
-  }
-
-  PJ::Status loadConfig(std::string_view config_json) override {
-    config_.assign(config_json);
-    const QJsonObject object =
-        QJsonDocument::fromJson(QByteArray(config_json.data(), static_cast<qsizetype>(config_json.size()))).object();
-    first_value_ = object.value(u"first_value"_s).toDouble(10.0);
-    rows_ = object.value(u"rows"_s).toInt(3);
-    park_ = object.value(u"park"_s).toBool(false);
-    extra_rows_ = object.value(u"extra_rows"_s).toInt(0);
-    warning_ = object.value(u"warning"_s).toString().toStdString();
-    stop_failure_ = object.value(u"stop_failure"_s).toString().toStdString();
-    object_only_ = object.value(u"object_only"_s).toBool(false);
-    if (const QString config_warning = object.value(u"config_warning"_s).toString(); !config_warning.isEmpty()) {
-      runtimeHost().reportMessage(PJ::DataSourceMessageLevel::kWarning, config_warning.toStdString());
-    }
-    return PJ::okStatus();
-  }
-
-  PJ::Status start() override {
-    state_ = PJ::DataSourceState::kStarting;
-    runtimeHost().notifyState(state_);
-
-    const auto fail = [this](std::string reason) -> PJ::Status {
-      runtimeHost().progressFinish();
-      state_ = PJ::DataSourceState::kFailed;
-      runtimeHost().notifyState(state_);
-      return PJ::unexpected(std::move(reason));
-    };
-
-    if (auto status = runtimeHost().progressStart("reload-probe", static_cast<uint64_t>(rows_), true); !status) {
-      return fail(status.error());
-    }
-    if (!warning_.empty()) {
-      runtimeHost().reportMessage(PJ::DataSourceMessageLevel::kWarning, warning_);
-    }
-    if (!stop_failure_.empty()) {
-      runtimeHost().requestStop(PJ::DataSourceState::kFailed, stop_failure_);
-      return PJ::okStatus();
-    }
-    if (object_only_) {
-      const auto* object_host = objectWriteHost();
-      if (object_host == nullptr) {
-        return fail("no object write host");
-      }
-      auto object_topic = object_host->registerTopic("reload_probe/blob", "{}");
-      if (!object_topic) {
-        return fail(object_topic.error());
-      }
-      const std::vector<std::uint8_t> bytes{1, 2, 3};
-      if (auto status = object_host->pushOwned(
-              *object_topic, PJ::Timestamp{100}, PJ::Span<const std::uint8_t>(bytes.data(), bytes.size()));
-          !status) {
-        return fail(status.error());
-      }
-      runtimeHost().progressFinish();
-      runtimeHost().requestStop(PJ::DataSourceState::kStopped, "import complete");
-      return PJ::okStatus();
-    }
-    auto topic = writeHost().ensureTopic("reload_probe/value");
-    if (!topic) {
-      return fail(topic.error());
-    }
-
-    for (int index = 1; index <= rows_; ++index) {
-      auto status = writeHost().appendRecord(
-          *topic, PJ::Timestamp{static_cast<int64_t>(index) * 100},
-          {{.name = "value", .value = first_value_ + static_cast<double>(index)}});
-      if (!status) {
-        return fail(status.error());
-      }
-      if (park_ && index == rows_) {
-        // FileLoader throttles worker-side flushes: sleep past it so the progressUpdate below commits these rows into
-        // the live engine, the partial replacement the shutdown then has to undo.
-        std::this_thread::sleep_for(kPastFlushInterval);
-      }
-      if (!runtimeHost().progressUpdate(static_cast<uint64_t>(index))) {
-        return fail("cancelled via progress");
-      }
-    }
-
-    if (extra_rows_ > 0) {
-      auto extra = writeHost().ensureTopic("reload_probe/extra");
-      if (!extra) {
-        return fail(extra.error());
-      }
-      for (int index = 1; index <= extra_rows_; ++index) {
-        if (auto status = writeHost().appendRecord(
-                *extra, PJ::Timestamp{static_cast<int64_t>(index) * 100}, {{.name = "value", .value = 1.0}});
-            !status) {
-          return fail(status.error());
-        }
-      }
-    }
-
-    if (park_) {
-      {
-        ReloadProbeState& state = reloadProbeState();
-        const std::lock_guard lock(state.mutex);
-        state.parked = true;
-      }
-      // Hold the worker on the real running-worker path: joinForShutdown's requestStop() releases it.
-      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-      while (!runtimeHost().isStopRequested() && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      }
-      if (!runtimeHost().isStopRequested()) {
-        return fail("timed out waiting for the shutdown stop request");
-      }
-      return fail("stopped while parked");
-    }
-
-    runtimeHost().progressFinish();
-    state_ = PJ::DataSourceState::kStopped;
-    runtimeHost().notifyState(state_);
-    runtimeHost().requestStop(PJ::DataSourceState::kStopped, "import complete");
-    return PJ::okStatus();
-  }
-
-  void stop() override {
-    state_ = PJ::DataSourceState::kStopped;
-  }
-
-  PJ::DataSourceState currentState() const override {
-    return state_;
-  }
-
- private:
-  std::string config_ = "{}";
-  double first_value_ = 10.0;
-  int rows_ = 3;
-  bool park_ = false;
-  int extra_rows_ = 0;        // rows of a second topic, "reload_probe/extra", at the same stamps
-  std::string warning_;       // reported as a WARNING before any row
-  std::string stop_failure_;  // a FAILED request_stop, then success with no row
-  bool object_only_ = false;  // one object entry, no scalar topic
-  PJ::DataSourceState state_ = PJ::DataSourceState::kIdle;
-};
-
-const PJ_data_source_vtable_t* reloadProbeVtable() {
-  return staticSourceVtable<ReloadProbeSource>(
-      R"({"id":"reload-probe-source","name":"Reload Probe Source","version":"1.0.0",)"
-      R"("file_extensions":[".reloadprobe"]})");
 }
 
 // Records every loadFinished emission so tests can assert exactly-once and the terminal payload (outcome / effective
@@ -1199,6 +699,265 @@ TEST_F(FileLoaderTest, NamedPluginIsSelectedWhenInstalledEvenIfNotRequired) {
   EXPECT_EQ(selected_plugin, u"Alternate Mock File Source"_s);
 }
 
+struct ChooserLoad {
+  PJ::LoadOutcome outcome = PJ::LoadOutcome::kFailed;
+  QString plugin_id;  // fileLoaded's plugin, empty when none loaded
+};
+
+// loadAndWait with a dialog parent (the chooser is asked only for interactive loads), waiting for loadFinished so a
+// cancel is seen too.
+ChooserLoad loadWithParent(PJ::FileLoader& loader, const QString& path, QWidget* parent, const PJ::LoadHints& hints) {
+  QEventLoop loop;
+  ChooserLoad result;
+  bool done = false;
+  const auto loaded = QObject::connect(
+      &loader, &PJ::FileLoader::fileLoaded, &loop,
+      [&](const QString&, const QString&, const QString& plugin_id, const QString&, const QString&) {
+        result.plugin_id = plugin_id;
+      });
+  const auto finished = QObject::connect(
+      &loader, &PJ::FileLoader::loadFinished, &loop,
+      [&](quint64, PJ::LoadOutcome outcome, const QString&, PJ::DatasetId, const QVector<PJ::DatasetId>&,
+          const QString&) {
+        result.outcome = outcome;
+        done = true;
+        loop.quit();
+      });
+  loader.loadFile(PJ::LoadInput::fromNativePath(path), parent, hints);
+  if (!done) {
+    QTimer::singleShot(10000, &loop, [&loop]() { loop.quit(); });  // safety: fail, don't hang CI
+    loop.exec();
+  }
+  QObject::disconnect(loaded);
+  QObject::disconnect(finished);
+  return result;
+}
+
+// The alternate mock source claims .mock too, and no earlier pick of this test run is remembered.
+void FileLoaderTest_registerSecondMockLoader(PJ::AppSession& app_session) {
+  QSettings().remove(u"FileLoader/lastLoader"_s);
+  auto& extensions = app_session.extensionCatalog();
+  const auto original_matches = extensions.findSourcesForExtension(u".mock"_s);
+  ASSERT_EQ(original_matches.size(), 1u);
+  ASSERT_TRUE(extensions.pluginCatalog().registerStaticDataSource(
+      alternateMockSourceVtable(original_matches.front()->library.vtable())));
+}
+
+constexpr auto kAlternateId = "alternate-mock-file-source";
+
+PJ::LoaderAnswer pick(const char* manifest_id, bool this_session = false) {
+  return {.manifest_id = QString::fromUtf8(manifest_id), .this_session = this_session};
+}
+
+// Two loaders claim .mock and nothing names one: the chooser lists both in catalog order, the first preselected, and
+// its pick loads, also when it answers after the load suspended.
+TEST_F(FileLoaderTest, LoaderChooserPicksAmongSeveralLoadersForTheExtension) {
+  FileLoaderTest_registerSecondMockLoader(*app_session_);
+  PJ::ExtensionLoaders offered;
+  QString offered_file;
+  loader_->setLoaderChooser([&](QWidget*, const QString& file_name, const PJ::ExtensionLoaders& loaders, auto done) {
+    offered = loaders;
+    offered_file = file_name;
+    QTimer::singleShot(0, [done = std::move(done)]() { done(pick(kAlternateId)); });
+    return std::function<void()>{};
+  });
+  QWidget parent;
+  const ChooserLoad run = loadWithParent(*loader_, mock_path_, &parent, PJ::LoadHints{});
+
+  EXPECT_EQ(run.outcome, PJ::LoadOutcome::kLoaded);
+  EXPECT_EQ(run.plugin_id, u"Alternate Mock File Source"_s);
+  ASSERT_EQ(offered.choices.size(), 2u);
+  EXPECT_EQ(offered.choices[0].name, u"Mock File Source"_s);
+  EXPECT_EQ(offered.choices[1].manifest_id, QString::fromUtf8(kAlternateId));
+  EXPECT_EQ(offered.preselected, u"mock-file-source"_s);
+  EXPECT_EQ(offered.extension, u".mock"_s);
+  EXPECT_EQ(offered_file, QFileInfo(mock_path_).fileName());
+}
+
+TEST_F(FileLoaderTest, LoaderChooserCancelLoadsNothing) {
+  FileLoaderTest_registerSecondMockLoader(*app_session_);
+  loader_->setLoaderChooser([](QWidget*, const QString&, const auto&, auto done) {
+    done(std::nullopt);
+    return std::function<void()>{};
+  });
+  QWidget parent;
+  const ChooserLoad run = loadWithParent(*loader_, mock_path_, &parent, PJ::LoadHints{});
+
+  EXPECT_EQ(run.outcome, PJ::LoadOutcome::kCancelled);
+  EXPECT_TRUE(run.plugin_id.isEmpty());
+  EXPECT_TRUE(session().createReader().listDatasets().empty());
+}
+
+// The last pick is the next question's preselection and the unattended default; "this session" stops asking.
+TEST_F(FileLoaderTest, LoaderChooserRemembersTheLastPickAndTheSessionPin) {
+  FileLoaderTest_registerSecondMockLoader(*app_session_);
+  int asked = 0;
+  QString preselected;
+  bool pin = false;
+  loader_->setLoaderChooser([&](QWidget*, const QString&, const PJ::ExtensionLoaders& loaders, auto done) {
+    ++asked;
+    preselected = loaders.preselected;
+    done(pick(kAlternateId, pin));
+    return std::function<void()>{};
+  });
+  QWidget parent;
+  ASSERT_EQ(loadWithParent(*loader_, makeMockFile(u"a.mock"_s), &parent, {}).outcome, PJ::LoadOutcome::kLoaded);
+  ASSERT_EQ(loadWithParent(*loader_, makeMockFile(u"b.mock"_s), &parent, {}).outcome, PJ::LoadOutcome::kLoaded);
+  EXPECT_EQ(preselected, QString::fromUtf8(kAlternateId)) << "the last pick is preselected";
+  EXPECT_EQ(
+      loadWithParent(*loader_, makeMockFile(u"headless.mock"_s), nullptr, {}).plugin_id,
+      u"Alternate Mock File Source"_s)
+      << "an unattended load takes the last pick";
+
+  pin = true;
+  ASSERT_EQ(loadWithParent(*loader_, makeMockFile(u"c.mock"_s), &parent, {}).outcome, PJ::LoadOutcome::kLoaded);
+  EXPECT_EQ(asked, 3);
+  EXPECT_EQ(
+      loadWithParent(*loader_, makeMockFile(u"d.mock"_s), &parent, {}).plugin_id, u"Alternate Mock File Source"_s);
+  EXPECT_EQ(asked, 3) << "a session pin is not asked again";
+}
+
+// The chooser is not asked when there is nothing to choose or nobody to ask: a single match, hints that name an
+// installed plugin (layout replay, reload), a load without a dialog parent (layout import, agents) or with kNever.
+TEST_F(FileLoaderTest, LoaderChooserIsNotAskedWithoutAChoiceOrAParent) {
+  int asked = 0;
+  loader_->setLoaderChooser([&asked](QWidget*, const QString&, const auto&, auto done) {
+    ++asked;
+    done(std::nullopt);
+    return std::function<void()>{};
+  });
+  QWidget parent;
+  EXPECT_EQ(
+      loadWithParent(*loader_, makeMockFile(u"single.mock"_s), &parent, PJ::LoadHints{}).plugin_id,
+      u"Mock File Source"_s);
+  EXPECT_EQ(asked, 0) << "a single match never asks";
+
+  FileLoaderTest_registerSecondMockLoader(*app_session_);
+  PJ::LoadHints named;
+  named.expected_manifest_id = QString::fromUtf8(kAlternateId);
+  EXPECT_EQ(
+      loadWithParent(*loader_, makeMockFile(u"named.mock"_s), &parent, named).plugin_id,
+      u"Alternate Mock File Source"_s);
+  EXPECT_EQ(
+      loadWithParent(*loader_, makeMockFile(u"headless.mock"_s), nullptr, PJ::LoadHints{}).plugin_id,
+      u"Mock File Source"_s)
+      << "without a parent the preselected (first) loader loads";
+  PJ::LoadHints never;
+  never.dialog_policy = PJ::DialogPolicy::kNever;
+  EXPECT_EQ(loadWithParent(*loader_, makeMockFile(u"never.mock"_s), &parent, never).plugin_id, u"Mock File Source"_s);
+  EXPECT_EQ(asked, 0);
+}
+
+// Hints naming a plugin that is not installed do not decide: an interactive load still asks.
+TEST_F(FileLoaderTest, LoaderChooserAsksWhenTheNamedPluginIsMissing) {
+  FileLoaderTest_registerSecondMockLoader(*app_session_);
+  int asked = 0;
+  loader_->setLoaderChooser([&asked](QWidget*, const QString&, const auto&, auto done) {
+    ++asked;
+    done(pick(kAlternateId));
+    return std::function<void()>{};
+  });
+  PJ::LoadHints named;
+  named.expected_plugin_id = u"Uninstalled Loader"_s;
+  QWidget parent;
+  EXPECT_EQ(
+      loadWithParent(*loader_, makeMockFile(u"gone.mock"_s), &parent, named).plugin_id,
+      u"Alternate Mock File Source"_s);
+  EXPECT_EQ(asked, 1);
+}
+
+// A batch asks once per extension: its other files take the same loader, and a cancel cancels them all.
+TEST_F(FileLoaderTest, LoaderChooserIsAskedOncePerBatch) {
+  FileLoaderTest_registerSecondMockLoader(*app_session_);
+  int asked = 0;
+  bool cancel = false;
+  loader_->setLoaderChooser([&](QWidget*, const QString&, const auto&, auto done) {
+    ++asked;
+    done(cancel ? std::nullopt : std::optional(pick(kAlternateId)));
+    return std::function<void()>{};
+  });
+  QWidget parent;
+  PJ::LoadHints hints;
+  hints.batch = std::make_shared<PJ::LoadBatch>();
+  EXPECT_EQ(
+      loadWithParent(*loader_, makeMockFile(u"first.mock"_s), &parent, hints).plugin_id,
+      u"Alternate Mock File Source"_s);
+  EXPECT_EQ(
+      loadWithParent(*loader_, makeMockFile(u"second.mock"_s), &parent, hints).plugin_id,
+      u"Alternate Mock File Source"_s);
+  EXPECT_EQ(asked, 1);
+
+  cancel = true;
+  hints.batch = std::make_shared<PJ::LoadBatch>();
+  EXPECT_EQ(
+      loadWithParent(*loader_, makeMockFile(u"third.mock"_s), &parent, hints).outcome, PJ::LoadOutcome::kCancelled);
+  EXPECT_EQ(
+      loadWithParent(*loader_, makeMockFile(u"fourth.mock"_s), &parent, hints).outcome, PJ::LoadOutcome::kCancelled);
+  EXPECT_EQ(asked, 2) << "a cancelled choice is not asked again for the batch's other files";
+}
+
+// Several files of a type two loaders claim go through the batch question, which picks the loader, even when no
+// loader would repeat a configuration dialog (the mock sources have none): the chooser is never asked per file.
+TEST_F(FileLoaderTest, LoadFilesAsksTheLoaderOnceInTheBatchQuestion) {
+  FileLoaderTest_registerSecondMockLoader(*app_session_);
+  int batch_asked = 0;
+  std::vector<PJ::ExtensionLoaders> offered;
+  loader_->setBatchAsker(
+      [&](QWidget*, const QStringList&, const std::vector<PJ::ExtensionLoaders>& extensions, auto done) {
+        ++batch_asked;
+        offered = extensions;
+        auto batch = std::make_shared<PJ::LoadBatch>();
+        batch->mode = PJ::BatchDialogMode::kShowAll;
+        batch->loaders.insert(u".mock"_s, QString::fromUtf8(kAlternateId));
+        done(batch, false);
+      });
+  int chooser_asked = 0;
+  loader_->setLoaderChooser([&](QWidget*, const QString&, const auto&, auto done) {
+    ++chooser_asked;
+    done(std::nullopt);
+    return std::function<void()>{};
+  });
+  QStringList loaded_by;
+  QObject::connect(
+      loader_.get(), &PJ::FileLoader::fileLoaded, loader_.get(),
+      [&](const QString&, const QString&, const QString& plugin_id, const QString&, const QString&) {
+        loaded_by.push_back(plugin_id);
+      });
+  QWidget parent;
+  loader_->loadFiles({makeMockFile(u"x1.mock"_s), makeMockFile(u"x2.mock"_s)}, &parent);
+  ASSERT_TRUE(pj_app_test::pumpUntil([&loaded_by]() { return loaded_by.size() == 2; }));
+
+  EXPECT_EQ(batch_asked, 1);
+  EXPECT_EQ(chooser_asked, 0);
+  ASSERT_EQ(offered.size(), 1u);
+  EXPECT_EQ(offered[0].file_count, 2);
+  EXPECT_EQ(offered[0].choices.size(), 2u);
+  EXPECT_EQ(loaded_by, (QStringList{u"Alternate Mock File Source"_s, u"Alternate Mock File Source"_s}));
+}
+
+// Shutdown while the chooser is open closes it and ends the load once; a late answer is ignored.
+TEST_F(FileLoaderTest, ShutdownClosesAnOpenLoaderChooser) {
+  FileLoaderTest_registerSecondMockLoader(*app_session_);
+  std::function<void(std::optional<PJ::LoaderAnswer>)> late_done;
+  bool closed = false;
+  loader_->setLoaderChooser([&](QWidget*, const QString&, const auto&, auto done) {
+    late_done = std::move(done);
+    return std::function<void()>([&closed]() { closed = true; });
+  });
+  int finished = 0;
+  QObject::connect(loader_.get(), &PJ::FileLoader::loadFinished, loader_.get(), [&finished]() { ++finished; });
+  QWidget parent;
+  loader_->loadFile(PJ::LoadInput::fromNativePath(mock_path_), &parent, PJ::LoadHints{});
+  ASSERT_TRUE(pj_app_test::pumpUntil([&late_done]() { return static_cast<bool>(late_done); }));
+
+  loader_->joinForShutdown();
+  EXPECT_TRUE(closed);
+  late_done(pick(kAlternateId));
+  QCoreApplication::processEvents();
+  EXPECT_EQ(finished, 1);
+  EXPECT_TRUE(session().createReader().listDatasets().empty());
+}
+
 // With kNever, a preset written for a plugin that is not installed is not replayed into the plugin that loads instead:
 // that one gets a bare filepath configuration.
 TEST_F(FileLoaderTest, NeverPolicyDoesNotReplayAnotherPluginsPreset) {
@@ -1534,19 +1293,19 @@ TEST_F(FileLoaderTest, ReopeningAMergedAwayFileLoadsANewDataset) {
 }
 
 // The shell uses the dataset -> file mapping to drop the right loaded-source entry when a dataset is removed.
-TEST_F(FileLoaderTest, SourcePathForDatasetTracksLoadedFileAndUntracks) {
+TEST_F(FileLoaderTest, SourcePathForDatasetTracksLoadedFileUntilItsRemoval) {
   ASSERT_TRUE(load());
   const PJ::DatasetId id = datasetNamed("sensors.mock");
   ASSERT_NE(id, 0u);
   EXPECT_EQ(loader_->sourcePathForDataset(id), mock_path_);
   EXPECT_TRUE(loader_->sourcePathForDataset(id + 1000).isEmpty());
 
-  loader_->untrackDataset(id);
-  EXPECT_TRUE(loader_->sourcePathForDataset(id).isEmpty()) << "untrackDataset must drop the association";
+  removeDatasetStorage(session(), catalog(), id);
+  EXPECT_TRUE(loader_->sourcePathForDataset(id).isEmpty()) << "the removal must drop the association";
 }
 
 // Source-path identity has ONE owner: SessionManager's registry. FileLoader is a pass-through, so plots/scenes/
-// processors resolving through the session see what the loader recorded, and untrackDataset clears the shared entry.
+// processors resolving through the session see what the loader recorded, and the removal clears the shared entry.
 TEST_F(FileLoaderTest, SourcePathRegistryLivesInSessionManager) {
   ASSERT_TRUE(load());
   const PJ::DatasetId id = datasetNamed("sensors.mock");
@@ -1554,7 +1313,7 @@ TEST_F(FileLoaderTest, SourcePathRegistryLivesInSessionManager) {
   EXPECT_EQ(session().datasetSourcePath(id), mock_path_);
   EXPECT_EQ(loader_->sourcePathForDataset(id), session().datasetSourcePath(id));
 
-  loader_->untrackDataset(id);
+  removeDatasetStorage(session(), catalog(), id);
   EXPECT_TRUE(session().datasetSourcePath(id).isEmpty());
 }
 
@@ -1585,10 +1344,7 @@ TEST_F(FileLoaderTest, RemovedDatasetDropsFromLiveSourcePaths) {
   EXPECT_TRUE(live_paths().contains(path_a));
   EXPECT_TRUE(live_paths().contains(path_b));
 
-  // Remove dataset a the way MainWindow::removeDatasetData does.
-  session().evictDatasetObjects(id_a);
-  catalog().removeDataset(id_a);
-  loader_->untrackDataset(id_a);
+  removeDatasetStorage(session(), catalog(), id_a);
 
   const QSet<QString> live = live_paths();
   EXPECT_FALSE(live.contains(path_a)) << "removed dataset's file must not be a live source (no resurrection)";
@@ -1605,11 +1361,7 @@ TEST_F(FileLoaderTest, RealDeleteThenPreferReuseReloadReIngestsFreshDataset) {
   ASSERT_EQ(singleTopicRowCount(id), 3);
   ASSERT_EQ(catalog().items().size(), 1u);
 
-  // Real delete the way MainWindow::removeDatasetData does it: erase objects, drop catalog items WITHOUT a tombstone,
-  // then erase the engine's scalar storage.
-  session().evictDatasetObjects(id);
-  catalog().removeDataset(id, /*tombstone=*/false);
-  session().dataEngine().removeDataset(id);
+  removeDatasetStorage(session(), catalog(), id);
 
   EXPECT_TRUE(session().createReader().listDatasets().empty()) << "dataset truly erased from the engine";
   EXPECT_TRUE(catalog().items().empty()) << "no catalog items survive a real delete";
@@ -3397,6 +3149,44 @@ TEST_F(FileLoaderTest, FanoutLoadReportsAllProducedDatasets) {
   EXPECT_FALSE(session().hasActiveIngests());
 }
 
+// A fan-out entry's last rows land with the worker's final flush, after its last progress tick: they are published
+// before the load reports done, so the eager filters, the marker rules and the curves bound to its topics see every
+// row by then.
+TEST_F(FileLoaderTest, FanoutEntriesPublishTheRowsOfTheirFinalFlush) {
+  const QString path = makeMockFile(u"final_fan.mock"_s);
+  QObject context;
+  QHash<PJ::TopicId, int64_t> rows_announced;
+  QObject::connect(
+      &session(), &PJ::SessionManager::samplesIngested, &context,
+      [this, &rows_announced](const QVector<PJ::TopicId>& ids, bool /*live*/) {
+        const PJ::DataReader reader = session().createReader();
+        for (const PJ::TopicId id : ids) {
+          const auto metadata = reader.getMetadata(id);
+          rows_announced[id] = metadata.has_value() ? static_cast<int64_t>(metadata->total_row_count) : -1;
+        }
+      });
+  QHash<PJ::TopicId, int64_t> rows_announced_at_loaded;
+  QObject::connect(
+      loader_.get(), &PJ::FileLoader::fileLoaded, &context, [&] { rows_announced_at_loaded = rows_announced; });
+
+  // Outside the assertion macro: MSVC 14.4x misreads a raw string holding \" in a macro argument (C2017).
+  const auto hints =
+      loadHints(uR"({"__pj_fanout":["{\"display_suffix\":\"left\"}","{\"display_suffix\":\"right\"}"]})"_s);
+  ASSERT_TRUE(loadAndWait(path, hints));
+  pumpUntilIdle(*loader_);
+
+  for (const char* entry : {"final_fan/left", "final_fan/right"}) {
+    const PJ::DatasetId dataset_id = datasetNamed(entry);
+    ASSERT_NE(dataset_id, 0u) << entry;
+    const auto topics = session().createReader().listTopics(dataset_id);
+    ASSERT_FALSE(topics.empty()) << entry;
+    for (const PJ::TopicId topic : topics) {
+      EXPECT_EQ(rows_announced_at_loaded.value(topic, 0), singleTopicRowCount(dataset_id))
+          << entry << ": the rows of its final flush were not published before the load finished";
+    }
+  }
+}
+
 // The pre-catalog commit seam: loadCommitting fires synchronously while a fully-loaded single-instance request
 // commits (dataset + source path + captured config installed, catalog rebuild not yet published) and strictly
 // before fileLoaded/loadFinished.
@@ -3505,7 +3295,7 @@ TEST_F(FileLoaderTest, DialogPolicyNeverRejectedPresetFailsInsteadOfFallback) {
 // Fixture for the shutdown-while-suspended-at-the-plugin-config-dialog path: stages the test-only dialog_probe_source
 // plugin (kCapabilityHasDialog, embedded dialog that records onRejected/destroy order to PJ_DIALOG_PROBE_FILE) and
 // drives a real FileLoader against it with the INTERACTIVE dialog policy, so the prologue coroutine suspends on
-// DataSourceDialogAwaiter with the dialog open.
+// CallbackAwaiter with the dialog open.
 class DialogShutdownTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -3603,7 +3393,7 @@ TEST_F(DialogShutdownTest, ShutdownWhileSuspendedAtDialogRejectsBeforeDestroy) {
   // Nothing recorded yet: the load's dialog is open, not rejected, not destroyed.
   ASSERT_TRUE(readProbeLines(probe_path_).empty());
 
-  // Destroys the suspended prologue frame: the DataSourceDialogAwaiter dtor cancels the dialog (reject -> onRejected),
+  // Destroys the suspended prologue frame: the CallbackAwaiter dtor cancels the dialog (reject -> onRejected),
   // THEN the frame's DataSourceHandle destroys the embedded dialog.
   loader_->joinForShutdown();
   EXPECT_FALSE(loader_->isBusy());
@@ -4227,6 +4017,76 @@ TEST_F(FileLoaderTest, PluginWarningDuringImportReachesTheDiagnosticSink) {
   EXPECT_EQ(messages[0].source, u"Fanout Probe Source"_s);
   EXPECT_EQ(messages[0].message, u"warn.fanoutprobe: probe warning"_s);
   EXPECT_TRUE(capture.withId(u"data-source-load-failed"_s).empty());
+}
+
+// Removing the dataset of the fan-out entry in flight stops that entry as its row's bin does: cancelled, with no load
+// failure reported, and the entries after it still load.
+TEST_F(FileLoaderTest, RemovingAFanoutEntrysDatasetDiscardsOnlyThatEntry) {
+  ASSERT_TRUE(installFanoutProbe());
+  DiagnosticCapture capture;
+  loader_->setDiagnosticSink(capture.bridge.sink());
+  const QString path = makeMockFile(u"rowremove.fanoutprobe"_s);
+  const PJ::LoadHints hints =
+      fanoutProbeHints(uR"({"__pj_fanout":["{\"display_suffix\":\"cancel\"}","{\"display_suffix\":\"third\"}"]})"_s);
+  IngestLifecycleRecorder ingest_lifecycle(session());
+  bool removed = false;
+  const auto remove_connection = QObject::connect(
+      &session(), &PJ::SessionManager::ingestBegan, loader_.get(),
+      [this, &removed](PJ::IngestToken token, const QString& label, quint64) {
+        if (label != u"fanout-probe:cancel"_s || removed) {
+          return;
+        }
+        removed = true;
+        (void)session().removeDataset(token.dataset_id);
+        releaseFanoutProbeCancelEntry();
+      });
+
+  (void)loadAndWait(path, hints);
+  QObject::disconnect(remove_connection);
+  pj_app_test::flushQueuedEvents(2);
+
+  ASSERT_TRUE(removed);
+  EXPECT_TRUE(capture.withId(u"data-source-load-failed"_s).empty()) << capture.entries.front().message.toStdString();
+  EXPECT_NE(datasetNamed("rowremove/third"), 0u) << "the entry after the removed one still loads";
+  const auto* removed_begin = ingest_lifecycle.beginForLabel(u"fanout-probe:cancel"_s);
+  ASSERT_NE(removed_begin, nullptr);
+  const auto* removed_end = ingest_lifecycle.endFor(removed_begin->token);
+  ASSERT_NE(removed_end, nullptr);
+  EXPECT_EQ(removed_end->outcome, PJ::IngestOutcome::kCancelled);
+}
+
+// An entry that already finished is no longer the load's to report once its dataset is removed while a later entry
+// still loads: the load names only the datasets that remain.
+TEST_F(FileLoaderTest, AFinishedFanoutEntryRemovedMidLoadIsNotReportedLoaded) {
+  ASSERT_TRUE(installFanoutProbe());
+  const QString path = makeMockFile(u"doneremove.fanoutprobe"_s);
+  const PJ::LoadHints hints = fanoutProbeHints(
+      uR"({"__pj_fanout":["{\"display_suffix\":\"first\"}","{\"display_suffix\":\"cancel\"}","{\"display_suffix\":\"third\"}"]})"_s);
+  LoadFinishedRecorder recorder(*loader_);
+  PJ::DatasetId first = 0;
+  const auto remove_connection = QObject::connect(
+      &session(), &PJ::SessionManager::ingestBegan, loader_.get(),
+      [this, &first](PJ::IngestToken token, const QString& label, quint64) {
+        if (label != u"fanout-probe:cancel"_s || first != 0) {
+          return;
+        }
+        first = datasetNamed("doneremove/first");
+        (void)session().removeDataset(first);
+        EXPECT_TRUE(session().requestCancel(token, /*keep_partial=*/false));
+        releaseFanoutProbeCancelEntry();
+      });
+  const auto disconnect = qScopeGuard([&remove_connection] { QObject::disconnect(remove_connection); });
+
+  (void)loadAndWait(path, hints);
+  pj_app_test::flushQueuedEvents(2);
+
+  ASSERT_NE(first, 0u) << "the first entry had not finished when the second began";
+  const PJ::DatasetId third = datasetNamed("doneremove/third");
+  ASSERT_NE(third, 0u);
+  ASSERT_EQ(recorder.events.size(), 1u);
+  EXPECT_EQ(recorder.events.front().outcome, PJ::LoadOutcome::kLoaded);
+  EXPECT_EQ(recorder.events.front().produced, QVector<PJ::DatasetId>{third}) << "the removed entry is reported loaded";
+  EXPECT_TRUE(session().datasetSourcePath(first).isEmpty()) << "the removed entry's source is recorded";
 }
 
 // The probe cannot express a missing file, so its "fail" suffix stands in: a

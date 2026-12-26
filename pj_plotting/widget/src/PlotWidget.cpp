@@ -22,6 +22,7 @@
 #include <QIODevice>
 #include <QIcon>
 #include <QInputDialog>
+#include <QLayout>
 #include <QMenu>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -29,6 +30,7 @@
 #include <QPen>
 #include <QScopedValueRollback>
 #include <QSettings>
+#include <QShowEvent>
 #include <QStringView>
 #include <QTextDocument>
 #include <QToolTip>
@@ -37,6 +39,7 @@
 #include <algorithm>
 #include <memory>
 #include <numeric>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -58,8 +61,11 @@
 #include "pj_plotting/TrackColorItem.h"
 #include "pj_plotting/TrackValueSeries.h"
 #endif
+#include "pj_plotting/PlotScaleDraw.h"
+#include "pj_plotting/PlotStatsPanel.h"
 #include "pj_plotting/PlotXml.h"
 #include "pj_plotting/PointSeriesXY.h"
+#include "pj_plotting/RevisionedSeries.h"
 #include "pj_plotting/XYCurveDialog.h"
 #include "pj_runtime/CatalogModel.h"
 #include "pj_runtime/CurveColorRegistry.h"
@@ -70,6 +76,7 @@
 #include "pj_runtime/XmlStateOptions.h"
 #include "pj_widgets/AppSettings.h"
 #include "pj_widgets/CurveTreeView.h"
+#include "pj_widgets/Dialog.h"
 #include "pj_widgets/FrameworkTokens.h"
 #include "pj_widgets/MessageBox.h"
 #include "pj_widgets/OwnedMenu.h"
@@ -322,12 +329,8 @@ PlotWidget::PlotWidget(SessionManager* session, CatalogModel* catalog, QWidget* 
   connect(
       qwtPlot()->axisWidget(QwtPlot::xBottom), &QwtScaleWidget::scaleDivChanged, this,
       &PlotWidget::visibleXRangeChanged);
-  // A tracker hides the samples outside the view only when it is positioned: re-sample after every axis change, or a
-  // zoom back over the tracker leaves its box hidden until the next seek. Not here: the curves still serve the
-  // previous window when the signal fires (see beforeCanvasReplot).
-  for (const QwtAxisId axis : {QwtAxisId(QwtPlot::xBottom), QwtAxisId(QwtPlot::yLeft)}) {
-    connect(qwtPlot()->axisWidget(axis), &QwtScaleWidget::scaleDivChanged, this, [this]() { trackers_stale_ = true; });
-  }
+  connect(
+      qwtPlot()->axisWidget(QwtPlot::yLeft), &QwtScaleWidget::scaleDivChanged, this, &PlotWidget::visibleYRangeChanged);
   gesture_undo_debounce_.setSingleShot(true);
   gesture_undo_debounce_.setInterval(kGestureUndoDebounceMs);
   connect(&gesture_undo_debounce_, &QTimer::timeout, this, [this]() {
@@ -339,18 +342,12 @@ PlotWidget::PlotWidget(SessionManager* session, CatalogModel* catalog, QWidget* 
     if (curveList().empty()) {
       pending_fit_ = PendingFit::kNone;
     }
-    if (!restoring_curves_) {
-      updateMaximumZoomArea();
-    }
     autoZoomPlotVertically();
     pruneHiddenMarkerScopes();
     (void)refreshMarkerScopeRowSet();  // curveListChanged itself is the rebuild trigger
     emit markerTargetsChanged();
     refreshMapBackground();
     refreshTrackColor();
-    // A removed curve's row and dot leave the tracker at the next replot, not the next seek. Not now: a curve just
-    // added has no window yet, and sampling it would copy its whole series.
-    trackers_stale_ = true;
   });
   connect(this, &PlotWidgetBase::dragEnterSignal, this, &PlotWidget::onDragEnterEvent);
   connect(this, &PlotWidgetBase::dragLeaveSignal, this, &PlotWidget::onDragLeaveEvent);
@@ -360,6 +357,8 @@ PlotWidget::PlotWidget(SessionManager* session, CatalogModel* catalog, QWidget* 
 }
 
 PlotWidget::~PlotWidget() {
+  // Before any member goes: the statistics panel reads this plot's curves, and Qt would delete it only in ~QWidget.
+  delete stats_window_.data();
   if (markers_item_ != nullptr) {
     markers_item_->detach();
     delete markers_item_;
@@ -398,10 +397,57 @@ void PlotWidget::setDataServices(SessionManager* session, CatalogModel* catalog)
   }
   session_ = session;
   catalog_ = catalog;
+  // Its panel reads and listens to the services it was opened with.
+  delete stats_window_.data();
   if (markers_item_ != nullptr) {
     markers_item_->setSession(session_);
   }
   reconnectDataSignals();
+}
+
+bool PlotWidget::setYLimits(YLimits limits) {
+  if (!PlotWidgetBase::setYLimits(limits)) {
+    return false;
+  }
+  if (!loading_state_) {
+    onZoomOutVerticalTriggered(/*emit_signal=*/false);
+  }
+  return true;
+}
+
+void PlotWidget::setModeXY(bool enable) {
+  // Statistics are per time-series curve.
+  if (enable) {
+    delete stats_window_.data();
+  }
+  PlotWidgetBase::setModeXY(enable);
+  refreshMapBackground();
+  refreshTrackColor();
+}
+
+void PlotWidget::showStatsWindow() {
+  if (stats_window_ == nullptr) {
+    if (session_ == nullptr || catalog_ == nullptr) {
+      return;
+    }
+    // Not modal: the user zooms the plot while reading its statistics.
+    stats_window_ = new Dialog(this);
+    stats_window_->setAttribute(Qt::WA_DeleteOnClose);
+    stats_window_->contentLayout()->setContentsMargins(0, 0, 0, 0);
+    stats_window_->contentLayout()->addWidget(new PlotStatsPanel(*this, *session_, *catalog_, stats_window_));
+    stats_window_->resize(960, 340);
+    setHostName(host_name_);
+  }
+  stats_window_->show();
+  stats_window_->raise();
+  stats_window_->activateWindow();
+}
+
+void PlotWidget::setHostName(const QString& name) {
+  host_name_ = name;
+  if (stats_window_ != nullptr) {
+    stats_window_->setDialogTitle(name.isEmpty() ? tr("Statistics") : tr("Statistics | %1").arg(name));
+  }
 }
 
 PlotWidget::CurveInfo* PlotWidget::addCurve(const QString& name, QColor color) {
@@ -437,7 +483,7 @@ PlotWidget::CurveInfo* PlotWidget::addCurve(const QString& name, QColor color) {
   }
 
   auto* adapter = new DatastoreCurveAdapter(session_, *descriptor);
-  auto* info = PlotWidgetBase::addCurve(name, adapter, color, curveDisplayName(*descriptor));
+  auto* info = PlotWidgetBase::addCurve(name, adapter, color, curveTitle(*descriptor));
   if (info == nullptr) {
     return nullptr;
   }
@@ -454,9 +500,8 @@ PlotWidget::CurveInfo* PlotWidget::addCurveFromPending(const QString& name, bool
 }
 
 bool PlotWidget::restoreCurveOrder(const QStringList& source_names) {
-  // A restore is not a user edit (no undo step), and the same curves keep the same bounds (no recompute).
+  // A restore is not a user edit (no undo step).
   const QScopedValueRollback loading(loading_state_, true);
-  const QScopedValueRollback restoring(restoring_curves_, true);
   if (!reorderCurves(source_names)) {
     return false;
   }
@@ -535,8 +580,7 @@ PlotWidget::CurveInfo* PlotWidget::addCurveXY(
   // stale deltas without a blue line.
   setReferenceLine(std::nullopt);
   // Style and width are plot-level: addCurve() above applied the plot's current ones. XY plots are not forced to Dots;
-  // they inherit the plot-level style, which the Curve Style toolbar controls. The curveListChanged handler has
-  // already recomputed the max zoom area.
+  // they inherit the plot-level style, which the Curve Style toolbar controls.
   // Reveal the ride-along marker at the current cursor at once, not on the next seek or tick (setTrackerPosition
   // replots).
   setTrackerPosition(last_tracker_time_sec_);
@@ -707,6 +751,8 @@ void PlotWidget::setTrackerEnabled(bool enabled) {
   if (tracker_ != nullptr) {
     tracker_->setEnabled(enabled && !isXYPlot());
   }
+  // setEnabled shows the box and every dot unsampled: re-sample at this replot even if no tracker input moved.
+  tracker_inputs_.clear();
   replot();
 }
 
@@ -749,8 +795,13 @@ bool PlotWidget::trackerValueBoxGliding() const noexcept {
 }
 
 void PlotWidget::beforeCanvasReplot() {
-  if (trackers_stale_) {
-    trackers_stale_ = false;
+  // A plot that was never shown (a test, an off-screen use) has no showEvent to catch up on, so it reconciles always.
+  if (!isVisible() && window()->isVisible()) {
+    return;
+  }
+  std::vector<std::uint64_t> inputs = trackerInputs();
+  if (inputs != tracker_inputs_) {
+    tracker_inputs_ = std::move(inputs);
     redrawTrackers();
   }
 }
@@ -759,6 +810,13 @@ void PlotWidget::changeEvent(QEvent* event) {
   PlotWidgetBase::changeEvent(event);  // re-derives the canvas colour first
   if (event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::PaletteChange) {
     redrawTrackers();
+  }
+}
+
+void PlotWidget::showEvent(QShowEvent* event) {
+  PlotWidgetBase::showEvent(event);
+  if (trackerInputs() != tracker_inputs_) {
+    replotOverlays();
   }
 }
 
@@ -774,6 +832,28 @@ void PlotWidget::redrawTrackers() {
   }
 }
 
+std::vector<std::uint64_t> PlotWidget::trackerInputs() {
+  const QwtPlot* plot = qwtPlot();
+  std::vector<std::uint64_t> inputs;
+  for (const QwtAxisId axis : {QwtAxisId(QwtPlot::xBottom), QwtAxisId(QwtPlot::yLeft)}) {
+    const QwtScaleMap map = plot->canvasMap(axis);
+    for (const double value : {map.s1(), map.s2(), map.p1(), map.p2()}) {
+      inputs.push_back(std::bit_cast<std::uint64_t>(value));
+    }
+  }
+  const auto* time_draw = dynamic_cast<const PlotTimeScaleDraw*>(plot->axisScaleDraw(QwtPlot::xBottom));
+  inputs.push_back(time_draw != nullptr ? 1U + static_cast<std::uint64_t>(time_draw->format()) : 0U);
+  for (const QwtPlotItem* item : plot->itemList(QwtPlotItem::Rtti_PlotCurve)) {
+    const auto* curve = static_cast<const QwtPlotCurve*>(item);
+    const auto* series = dynamic_cast<const RevisionedSeries*>(curve->data());
+    inputs.push_back(reinterpret_cast<std::uintptr_t>(curve));
+    inputs.push_back(series != nullptr ? series->contentRevision() : ++unrevisioned_serial_);
+    inputs.push_back((std::uint64_t{curve->pen().color().rgba()} << 1U) | (curve->isVisible() ? 1U : 0U));
+    inputs.push_back(qHash(curve->title().text()));
+  }
+  return inputs;
+}
+
 std::vector<ValueBoxRow> PlotWidget::trackerValueBoxRows() const {
   return tracker_ != nullptr ? tracker_->valueBoxRows() : std::vector<ValueBoxRow>{};
 }
@@ -785,14 +865,22 @@ QString PlotWidget::trackerValueBoxText() const {
 void PlotWidget::setShowPoints(bool show) {
   show_points_ = show;
   if (!show) {
-    if (show_point_marker_ != nullptr) {
-      show_point_marker_->setVisible(false);
-    }
-    if (show_point_text_ != nullptr) {
-      show_point_text_->setVisible(false);
-    }
+    hidePointInspector();
     replot();
   }
+}
+
+bool PlotWidget::hidePointInspector() {
+  const bool was_visible = show_point_marker_ != nullptr && show_point_marker_->isVisible();
+  if (show_point_marker_ != nullptr) {
+    show_point_marker_->setVisible(false);
+  }
+  if (show_point_text_ != nullptr) {
+    show_point_text_->setVisible(false);
+  }
+  show_point_last_pos_ = {};
+  show_point_last_text_.clear();
+  return was_visible;
 }
 
 bool PlotWidget::showPoints() const noexcept {
@@ -967,6 +1055,18 @@ QDomElement PlotWidget::xmlSaveState(QDomDocument& doc) const {
     }
     plot_element.appendChild(range_element);
   }
+  // <limitY>, PJ3's name and attributes, so a PJ3 layout keeps its limits; an absent attribute is an edge that follows
+  // the data.
+  if (const YLimits& limits = yLimits(); limits.min.has_value() || limits.max.has_value()) {
+    QDomElement limit_element = doc.createElement(u"limitY"_s);
+    if (limits.min.has_value()) {
+      limit_element.setAttribute(u"min"_s, QString::number(*limits.min, 'g', 17));
+    }
+    if (limits.max.has_value()) {
+      limit_element.setAttribute(u"max"_s, QString::number(*limits.max, 'g', 17));
+    }
+    plot_element.appendChild(limit_element);
+  }
 
   // A curve is identified by its stable topic + field path (PJ::LayoutXml), not the engine's opaque per-load catalog
   // key. On load (layout file or undo/redo snapshot) the path is re-resolved against the current dataset(s) to the
@@ -1058,6 +1158,15 @@ void PlotWidget::forgetPendingCurveIntent(const QDomElement& curve_element, bool
   if (notify && !loading_state_) {
     emit undoableChange();
   }
+}
+
+void PlotWidget::discardAllDataReferences() {
+  pending_marker_scopes_.clear();
+  if (pending_curve_intents_.empty()) {
+    return;
+  }
+  pending_curve_intents_.clear();
+  emit pendingCurveIntentsChanged();
 }
 
 bool PlotWidget::parseState(const QDomElement& plot_element, ParsedState& parsed) {
@@ -1194,6 +1303,23 @@ bool PlotWidget::parseState(const QDomElement& plot_element, ParsedState& parsed
     parsed.viewport = view;
   }
 
+  if (const QDomElement limit = plot_element.firstChildElement(u"limitY"_s); !limit.isNull()) {
+    // An absent or unparsable edge follows the data; an inverted pair loads as none.
+    const auto edge = [&limit](const QString& attribute) -> std::optional<double> {
+      constexpr double kInf = std::numeric_limits<double>::infinity();
+      double value = std::numeric_limits<double>::quiet_NaN();
+      static_cast<void>(readXmlDouble(limit, attribute, std::nullopt, -kInf, kInf, value, XmlBadValue::kTolerate));
+      return std::isfinite(value) ? std::optional<double>(value) : std::nullopt;
+    };
+    parsed.y_limits.min = edge(u"min"_s);
+    parsed.y_limits.max = edge(u"max"_s);
+    if (parsed.y_limits.min.has_value() && parsed.y_limits.max.has_value() &&
+        *parsed.y_limits.min >= *parsed.y_limits.max) {
+      XmlOptionsRecorder::noteRejection(limit, u"min"_s, u"expected below max"_s);
+      parsed.y_limits = {};
+    }
+  }
+
   // Report-only: loadHiddenMarkerScopes parses them against the catalog.
   if (XmlOptionsRecorder::active()) {
     for (QDomElement marker_scope = plot_element.firstChildElement(u"marker_scope"_s); !marker_scope.isNull();
@@ -1227,6 +1353,8 @@ bool PlotWidget::xmlLoadState(const QDomElement& plot_element, bool autozoom) {
 
   const bool was_loading_state = loading_state_;
   loading_state_ = true;
+  // Before the viewport restore below: a layout without <range> auto-fits, and the fit honours the limits.
+  static_cast<void>(setYLimits(parsed.y_limits));
   // A wheel or pan armed just before the restore must not publish the restored state as a new undo step.
   gesture_undo_debounce_.stop();
   const bool intents_changing = !pending_curve_intents_.empty() || !parsed.pending_curves.empty();
@@ -1242,8 +1370,9 @@ bool PlotWidget::xmlLoadState(const QDomElement& plot_element, bool autozoom) {
   }
   const std::set<QString> desired_keys(desired_order.begin(), desired_order.end());
 
-  QStringList remove_titles;
-  QStringList kept_titles;
+  // By source name, the identity: two files' same series share a title.
+  QStringList remove_names;
+  QStringList kept_names;
   std::vector<QString> kept_keys;
   for (const CurveInfo& info : curveList()) {
     if (info.curve == nullptr) {
@@ -1254,9 +1383,9 @@ bool PlotWidget::xmlLoadState(const QDomElement& plot_element, bool autozoom) {
       existing_key = curveKey(info.source_name, xy_series->xSource().name, xy_series->ySource().name);
     }
     if (desired_keys.find(existing_key) == desired_keys.end()) {
-      remove_titles.push_back(info.curve->title().text());
+      remove_names.push_back(info.source_name);
     } else {
-      kept_titles.push_back(info.curve->title().text());
+      kept_names.push_back(info.source_name);
       kept_keys.push_back(existing_key);
     }
   }
@@ -1264,19 +1393,14 @@ bool PlotWidget::xmlLoadState(const QDomElement& plot_element, bool autozoom) {
   // when the kept curves are its leading entries; otherwise rebuild this plot's curves from the XML.
   if (kept_keys.size() > desired_order.size() ||
       !std::equal(kept_keys.begin(), kept_keys.end(), desired_order.begin())) {
-    remove_titles += kept_titles;
+    remove_names += kept_names;
   }
-  {
-    // Each recompute reads every sample of every curve: once per plot, not once per curve change.
-    const QScopedValueRollback defer(restoring_curves_, true);
-    for (const QString& title : remove_titles) {
-      removeCurve(title);
-    }
-    for (const ParsedCurve& curve : parsed.curves) {
-      applyParsedCurve(curve, /*preserve_viewport=*/false);
-    }
+  for (const QString& name : remove_names) {
+    removeCurve(name);
   }
-  updateMaximumZoomArea();
+  for (const ParsedCurve& curve : parsed.curves) {
+    applyParsedCurve(curve, /*preserve_viewport=*/false);
+  }
 
   loadHiddenMarkerScopes(plot_element);
 
@@ -1396,7 +1520,6 @@ PlotWidget::CurveInfo* PlotWidget::applyParsedCurve(const ParsedCurve& parsed, b
   // Style and width are plot-level (restored once in xmlLoadState); only colour and visibility are per curve.
   if (loaded_curve != nullptr) {
     loaded_curve->curve->setVisible(parsed.visible);
-    trackers_stale_ = true;  // a kept curve's colour or visibility may have changed; the caller replots
     loaded_curve->show_markers = parsed.markers_visible;
   }
   return loaded_curve;
@@ -1410,7 +1533,6 @@ void PlotWidget::zoomOut(bool emit_signal) {
 
   pending_fit_ = hasUsableCurveData() ? PendingFit::kNone : PendingFit::kFull;
   pending_fit_unlinked_ = false;
-  updateMaximumZoomArea();
   setZoomRectangle(maxZoomRect(), emit_signal);
   replot();
 }
@@ -1421,7 +1543,6 @@ void PlotWidget::zoomOutUnlinked() {
 }
 
 void PlotWidget::onZoomOutHorizontalTriggered(bool emit_signal) {
-  updateMaximumZoomArea();
   QRectF rect = currentBoundingRect();
   const Range<double> range_x = getVisualizationRangeX();
   rect.setLeft(range_x.min);
@@ -1431,7 +1552,6 @@ void PlotWidget::onZoomOutHorizontalTriggered(bool emit_signal) {
 }
 
 void PlotWidget::onZoomOutVerticalTriggered(bool emit_signal) {
-  updateMaximumZoomArea();
   QRectF rect = currentBoundingRect();
   const Range<double> range_y = getVisualizationRangeY(Range<double>{.min = rect.left(), .max = rect.right()});
   rect.setBottom(range_y.min);
@@ -1488,7 +1608,6 @@ void PlotWidget::onChangeCurveColor(const QString& curve_name, QColor new_color)
       registry->setColor(info->source_name, new_color.name());
     }
     emit curveColorChanged(info->source_name, new_color);
-    trackers_stale_ = true;
     replot();
   }
 }
@@ -1523,7 +1642,6 @@ void PlotWidget::setCurveVisible(const QString& curve_name, bool visible) {
     return;
   }
   const QString source_name = info->source_name;
-  trackers_stale_ = true;
   PlotWidgetBase::setCurveVisible(curve_name, visible);
   emit curveVisibilityChanged(source_name, visible);
   emit undoableChange();
@@ -1818,7 +1936,6 @@ bool PlotWidget::revalidate() {
       tracker_->redraw();
     }
   }
-  updateMaximumZoomArea();
   replot();
   return true;
 }
@@ -1868,12 +1985,8 @@ bool PlotWidget::eventFilter(QObject* obj, QEvent* event) {
       return true;
     }
   }
-  if (event->type() == QEvent::Leave && obj == qwtPlot()->canvas()) {
-    if (show_point_marker_ != nullptr && show_point_marker_->isVisible()) {
-      show_point_marker_->setVisible(false);
-      show_point_text_->setVisible(false);
-      replot();
-    }
+  if (event->type() == QEvent::Leave && obj == qwtPlot()->canvas() && hidePointInspector()) {
+    replot();
   }
   return false;
 }
@@ -2216,6 +2329,9 @@ void PlotWidget::canvasContextMenuTriggered(const QPoint& pos) {
     menu->addAction(QIcon(loadSvg(":/resources/svg/function.svg", theme)), tr("Apply Filter..."), this, [this]() {
       launchFilterEditor();
     });
+    menu->addAction(
+        QIcon(loadSvg(":/resources/svg/view_list.svg", theme)), tr("Show Data Statistics..."), this,
+        [this]() { showStatsWindow(); });
     addActionCategorySeparator(*menu);
   }
 
@@ -2266,12 +2382,6 @@ void PlotWidget::canvasContextMenuTriggered(const QPoint& pos) {
   menu->addAction(action_remove_all_curves_);
   action_remove_all_curves_->setEnabled(!curveList().empty());
   showOwnedMenu(menu, qwtPlot()->canvas()->mapToGlobal(pos));
-}
-
-void PlotWidget::setModeXY(bool enable) {
-  PlotWidgetBase::setModeXY(enable);
-  refreshMapBackground();
-  refreshTrackColor();
 }
 
 void PlotWidget::setMapBackgroundEnabled(bool enabled) {
@@ -2639,7 +2749,60 @@ PlotWidgetBase::CurveStyle PlotWidget::curveStyleFromString(QString value) {
   return kLines;
 }
 
+QString PlotWidget::curveTitle(const CurveDescriptor& descriptor) const {
+  return curveDisplayName(descriptor, sharedNameQualifier(catalog_, descriptor.name));
+}
+
+void PlotWidget::scheduleCurveTitlesRefresh() {
+  if (curve_titles_refresh_scheduled_) {
+    return;
+  }
+  curve_titles_refresh_scheduled_ = true;
+  QMetaObject::invokeMethod(this, &PlotWidget::refreshCurveTitles, Qt::QueuedConnection);
+}
+
+void PlotWidget::refreshCurveTitles() {
+  curve_titles_refresh_scheduled_ = false;
+  if (catalog_ == nullptr) {
+    return;
+  }
+  bool changed = false;
+  for (CurveInfo& info : curveList()) {
+    // Only the time-series curves this plot titled: an XY curve's title is the alias the user typed, and a curve keyed
+    // apart from its source (the Filter Editor's filtered preview) carries its caller's title.
+    const auto* adapter = info.curve != nullptr ? dynamic_cast<DatastoreCurveAdapter*>(info.curve->data()) : nullptr;
+    if (adapter == nullptr || adapter->source().name != info.source_name) {
+      continue;
+    }
+    const QString title = curveTitle(adapter->source());
+    if (info.curve->title().text() != title) {
+      info.curve->setTitle(title);  // the legend follows
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return;
+  }
+  // The hover inspector holds a formatted title: hide it until the next hover. The trackers re-sample at the replot
+  // (the title is part of their reconcile key).
+  hidePointInspector();
+  emit curveTitlesChanged();
+  replot();
+}
+
 void PlotWidget::reconnectDataSignals() {
+  for (const QMetaObject::Connection& connection : catalog_title_connections_) {
+    disconnect(connection);
+  }
+  catalog_title_connections_.clear();
+  if (catalog_ != nullptr) {
+    catalog_title_connections_ = {
+        connect(catalog_, &CatalogModel::itemsAdded, this, &PlotWidget::scheduleCurveTitlesRefresh),
+        connect(catalog_, &CatalogModel::itemsRemoved, this, &PlotWidget::scheduleCurveTitlesRefresh),
+        connect(catalog_, &CatalogModel::itemsChanged, this, &PlotWidget::scheduleCurveTitlesRefresh),
+        connect(catalog_, &CatalogModel::cleared, this, &PlotWidget::scheduleCurveTitlesRefresh),
+    };
+  }
   if (samples_ingested_connection_) {
     disconnect(samples_ingested_connection_);
   }
@@ -2705,15 +2868,13 @@ void PlotWidget::reconnectDataSignals() {
           return;
         }
         if (live) {
-          // Follow-live: re-fit the axes so streaming samples beyond the drop-time range become visible; resetZoom
-          // subsumes updateMaximumZoomArea and the replot.
+          // Follow-live: re-fit the axes so streaming samples beyond the drop-time range become visible.
           pending_fit_ = PendingFit::kNone;
           resetZoom();
         } else if (pending_fit_ != PendingFit::kNone && hasUsableCurveData()) {
           // Rows of a plot fitted before it had any; the fit stays armed so the
           // next chunk widens the frame too.
           if (pending_fit_ == PendingFit::kFull) {
-            updateMaximumZoomArea();
             // Linked peers took this plot's empty or partial window; an XY plot's axes are its own.
             setZoomRectangle(maxZoomRect(), /*emit_signal=*/!pending_fit_unlinked_ && !isXYPlot());
             replot();
@@ -2722,7 +2883,6 @@ void PlotWidget::reconnectDataSignals() {
           }
         } else {
           // One-shot writers (file load) stay zoomed where the user left them.
-          updateMaximumZoomArea();
           replot();
         }
       });
@@ -2767,7 +2927,6 @@ void PlotWidget::reconnectDataSignals() {
     if (invalidateAdapterOffsets()) {
       QRectF viewport = currentBoundingRect();
       viewport.translate(delta_seconds, 0.0);
-      updateMaximumZoomArea();
       setZoomRectangle(viewport, /*emit_signal=*/false);
     }
     // The curves just moved to the new frame, so each tracker's cached intersection markers (the circles) were sampled
@@ -2784,9 +2943,6 @@ void PlotWidget::reconnectDataSignals() {
   display_offset_dataset_connection_ = connect(
       session_, qOverload<PJ::DatasetId>(&SessionManager::displayOffsetChanged), this, [this](DatasetId dataset_id) {
         if (invalidateAdapterOffsets(dataset_id)) {
-          // The max zoom-out rect (and the magnifier's wheel-out clamp) is view-independent data state: refresh it here
-          // or it stays frozen at the pre-drag union of curve ranges.
-          updateMaximumZoomArea();
           replot();  // current zoom; the source's curve slides into its new position
         }
       });

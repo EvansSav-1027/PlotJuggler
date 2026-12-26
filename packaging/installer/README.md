@@ -21,6 +21,7 @@ packaging/installer/
 ├── config.xml                                     # installer identity — version tokenised as __PJ_VERSION__
 ├── build_windows_installer.ps1                    # staging + binarycreator orchestrator (run on Windows)
 ├── build_windows_portable.ps1                     # ZIP of the staged payload
+├── publish_update_repo.ps1                        # publishes IFW online update repository metadata
 └── packages/
     └── io.plotjuggler.application/
         └── meta/
@@ -44,8 +45,9 @@ the same convention the Linux AppImage uses (`bin` beside `lib`):
 ```
 <TargetDir>/                         # @ApplicationsDirX64@/PlotJuggler4
 ├── bin/
-│   ├── PlotJuggler4.exe             # + Qt DLLs, Qt plugins, MSVC runtime, FFmpeg, CPython (+ Lib/, DLLs/, ._pth)
+│   ├── PlotJuggler4.exe             # + pj-plugin-check.exe, Qt DLLs, Qt plugins, MSVC runtime, FFmpeg, CPython (+ Lib/, DLLs/, ._pth)
 │   └── platforms/ …
+├── licenses/                        # license_mpl.txt, license_lgpl.txt, THIRD_PARTY_NOTICES.txt
 └── lib/plotjuggler/plugins/         # verified published plugins; app resolves bin/../lib/plotjuggler/plugins
     └── <registry-id>/
         ├── manifest.json
@@ -60,21 +62,20 @@ modules there too.
 
 ## Prerequisites on the Windows build host
 
-- **PJ4 already built** (Release) with CPython enabled:
+- **PJ4 already built** (Release) with CPython enabled (via `.\build.bat` or `.\build.bat --minimal`; `conanfile.txt`
+  already sets `cpython/*:shared=True` so `python3XX.dll` is built):
   ```powershell
-  conan install . --output-folder=build --build=missing `
-      -s build_type=Release -s compiler.cppstd=20 `
-      -o "cpython/*:shared=True"
-  cmake --preset ... ; cmake --build build --config Release
+  .\scripts\windows\install_qt6.ps1
+  .\build.bat --minimal
   ```
-  The `cpython/*:shared=True` override matches Windows CI and produces
-  `python3XX.dll` — the local default is static on MSVC and the installer
-  would then fail to find the runtime.
 - **The `msvc2022_64` Qt kit of `PJ_QT_VERSION`** (`versions.env`) — for `windeployqt.exe`. Auto-detected under `.qt`
-  (the `scripts/install_qt6.sh` / aqt layout); otherwise pass `-QtDir`.
-- **Qt Installer Framework tools** — for `binarycreator.exe`. Install via the Qt
-  Maintenance Tool, or `aqt install-tool --outputdir .qt windows desktop tools_ifw`.
-  Auto-detected next to `-QtDir` (aqt `.qt\Tools`) and under `C:\Qt\Tools`.
+  (the `scripts/windows/install_qt6.ps1` / aqt layout); otherwise pass `-QtDir`.
+- **Qt Installer Framework tools, version `PJ_QT_IFW_VERSION`** (`versions.env`) — for `binarycreator.exe`.
+  Install via the Qt Maintenance Tool, or `aqt install-tool --outputdir .qt windows desktop tools_ifw
+  qt.tools.ifw.<version without its dot>` with the aqt commit `windows-release.yml` installs (aqt 3.3.0 did not
+  find IFW 4.10 or 4.11). Auto-detected next to `-QtDir` (aqt `.qt\Tools`) and under `C:\Qt\Tools`, the pinned
+  version first. An installer built with IFW older than 4.10 cannot be uninstalled from Windows Settings
+  ([QTIFW-3330](https://qt-project.atlassian.net/browse/QTIFW-3330)): its maintenance tool opens and closes.
 - **Network access to the plugin registry and the selected release artifacts.**
   Plugins are downloaded from `pj-plugin-registry` and their registry SHA-256 is
   mandatory. Use `-SkipPlugins` for an app-only installer, or point
@@ -82,11 +83,11 @@ modules there too.
 
 ## Conan packages in CI
 
-The Windows CI and release workflows install with `-r=plotjuggler-conan -r=conancenter`
-(`scripts/configure_conan_remote.sh` registers the first; anonymous read is enough), keep
-`~/.conan2` in the Actions cache keyed on `conanfile.txt` and `conan.lock` (the "Compute Conan
-cache key" step of `windows-ci.yml`), and build from source what neither remote has. No
-workflow uploads Conan packages, so no JFrog credential is configured.
+The Windows CI and release workflows install with `-r=conancenter -r=plotjuggler-conan`
+(`scripts/configure_conan_remote.sh` registers the second, which serves what ConanCenter lacks;
+anonymous read is enough), keep `~/.conan2` in the Actions cache keyed on `conanfile.txt` and
+`conan.lock` (the "Compute Conan cache key" step of `windows-ci.yml`), and build from source what
+neither remote has. No workflow uploads Conan packages, so no JFrog credential is configured.
 
 ## Usage
 
@@ -126,7 +127,9 @@ The script:
    and absence of non-whitelisted plugins. Any failure stops before packaging.
 7. Renders `config.xml` / `package.xml` into the stage tree (version +
    release-date tokens substituted).
-8. Runs `binarycreator --offline-only` against the stage.
+8. Runs `binarycreator` against the stage: `--hybrid` with `-UpdateUrl`, `--offline-only` without. Both installers
+   carry their payload; from IFW 4.10 on, `--offline-only` strips `<RemoteRepositories>`, so only the hybrid one
+   leaves a maintenance tool that can update.
 
 Options: `-SkipPlugins` (fast core-only installer), `-PluginIds a,b,c` (override
 the curated registry ids), `-PluginRegistryUrl <url-or-json-path>` (registry
@@ -172,12 +175,16 @@ artifacts; version-tag builds attach both to the GitHub Release.
 
 ## Install-time behaviour
 
-- **Per-user install by default** — the wizard offers `%LOCALAPPDATA%\PlotJuggler4`
-  and does not call `gainAdminRights()`. Corporate machines that block UAC
-  prompts install without an escalation dialog. Admin-write locations still
-  work; the user just picks one.
-- **Replace-existing** — if the target directory already contains a PJ4
-  install, the wizard **asks before** running `maintenancetool purge`.
+- **Install directory** — the wizard offers `Program Files\PlotJuggler4`
+  (`@ApplicationsDirX64@` in `config.xml`), which needs elevation; the installer
+  asks for it when it writes there. The user can pick another directory.
+- **Existing install** — if the target directory already contains a PJ4 install,
+  the wizard refuses it and tells the user to uninstall first (`maintenancetool.exe`,
+  "Remove all components", or Settings > Apps; an install made by PlotJuggler 4.2.2 or older keeps its IFW 4.7
+  maintenance tool, which Settings cannot start on some Windows 11 machines). It does not run
+  `maintenancetool purge` itself: started from the unelevated installer, the purge
+  aborts under Program Files yet exits 0, and installing over the old tree left its
+  files and a second Add/Remove Programs entry (IFW 4.7, Windows 11 with UAC).
 - **Shortcuts** — Start Menu and Desktop link to `PlotJuggler4.exe`.
 
 ## Remote updates (maintenance tool)
@@ -254,12 +261,12 @@ the same rule for the same reason.)
 - **The URL is compiled in at install time.** Only machines that installed a
   build already carrying `-UpdateUrl` can ever check for updates — turning
   this on does nothing for anyone who installed an earlier release.
-- **An installer installs the newest published version.** With
-  `<RemoteRepositories>` set, IFW consults the update repository while
-  installing, so running an older installer after a newer release is published
-  installs the newer release (downloaded from the repository, checksummed).
-  The rehearsal's `update-check` pins the fetch with `--set-temp-repository`
-  to reproduce a machine that installed earlier.
+- **What an older installer installs.** Built with IFW 4.7 and `--offline-only`, an installer carrying
+  `<RemoteRepositories>` consulted the update repository while installing, so running it after a newer release was
+  published installed the newer release. The `--hybrid` installers IFW 4.11 builds are documented as offline
+  installers whose installation can be updated afterwards, so they should install their own payload; that has not
+  been observed. The rehearsal's `update-check` pins the install to the older run's repository with
+  `--set-temp-repository`, which reproduces a machine that installed earlier either way.
 - **No delta updates.** The app is a single component of several hundred MB,
   so an update re-downloads the whole payload. The `.deb` behaves the same
   way; do not expect Chrome-style patching.

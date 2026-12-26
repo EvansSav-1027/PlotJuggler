@@ -13,6 +13,7 @@
 //        "materialized":bool,   // optional: overrides the cache verdict
 //        "identity":"...",      // optional: overrides the source identity
 //        "topic":"...",         // optional: published topic of the progressive and capture modes
+//        "transforms":bool,     // optional: progressive also writes a FrameTransforms entry with its row
 //        "loader":"..."}        // optional: progressive-promoted's stock loader
 //     query_descriptor answers trust/path/identity/estimate and the is_materialized verdict (defaults: identity =
 //     "fake:"+path, materialized = whether the file exists; override both to script verdicts independent of the
@@ -49,6 +50,7 @@
 #include "pj_base/sdk/service_traits.hpp"
 #include "pj_base/sdk/toolbox_plugin_base.hpp"
 #include "pj_base/toolbox_protocol.h"
+#include "probe_transforms.h"
 
 namespace pj_fake_import {
 
@@ -264,6 +266,7 @@ struct ProgressiveScript {
   std::string descriptor;  // verbatim descriptor json for the promotion request
   std::string loader_id;   // promoted mode's stock loader manifest id
   bool promoted = false;
+  bool transforms = false;  // a FrameTransforms entry with the row, through the write surface
 };
 
 using ImportTerminalFn = void (*)(void*, PJ_descriptor_import_outcome_t, PJ_string_view_t) PJ_NOEXCEPT;
@@ -323,6 +326,15 @@ inline void progressiveWorker(
     conclude(PJ_DESCRIPTOR_IMPORT_FAILED, "progressive fake: appendRecord failed");
     return;
   }
+  if (script.transforms) {
+    const auto tf =
+        script.toolbox.registerObjectTopic(*source, script.topic + "/tf", pj_app_test::kProbeTransformsMetadata);
+    const std::vector<std::uint8_t> bytes = pj_app_test::probeTransformPayload(1, PJ::Timestamp{100});
+    if (!tf.has_value() || !script.toolbox.pushOwnedObject(*tf, PJ::Timestamp{100}, {bytes.data(), bytes.size()})) {
+      conclude(PJ_DESCRIPTOR_IMPORT_FAILED, "progressive fake: the FrameTransforms write failed");
+      return;
+    }
+  }
 
   // One deterministic tick: immediately throttle-eligible, it flushes the write host so the record is
   // reader-visible, then the host marshals on_ingest_progress to the GUI thread (SessionManager::updateIngest
@@ -381,6 +393,7 @@ struct CaptureScript {
   PJ::ToolboxRuntimeHostView runtime;
   std::string name;        // dataset name
   std::string topic;       // the one recorded (and declared) topic
+  std::string type_name;   // the runtime_host_object parser's schema: mock/image (an object) or mock/scalar (rows)
   std::string descriptor;  // verbatim request bytes — attached as the source record
 };
 
@@ -415,7 +428,7 @@ inline void captureWorker(
         PJ::ParserBindingRequest{
             .topic_name = script.topic,
             .parser_encoding = "runtime_host_object",
-            .type_name = "mock/image",
+            .type_name = script.type_name,
             .schema = PJ::Span<const uint8_t>{},
             .parser_config_json = R"({"k":1})",
         });
@@ -475,6 +488,8 @@ inline bool fakeStartImport(
     script.topic = scripted.value(QStringLiteral("topic"))
                        .toString(QStringLiteral("/") + QString::fromStdString(name))
                        .toStdString();
+    script.type_name =
+        scripted.value(QStringLiteral("parser_type")).toString(QStringLiteral("mock/image")).toStdString();
     script.descriptor.assign(request->descriptor_json.data, request->descriptor_json.size);
     job->worker = std::thread([job, script = std::move(script), on_dataset, on_terminal, callback_ctx] {
       captureWorker(job, script, on_dataset, on_terminal, callback_ctx);
@@ -504,6 +519,7 @@ inline bool fakeStartImport(
     script.loader_id =
         scripted.value(QStringLiteral("loader")).toString(QStringLiteral("mock-file-source")).toStdString();
     script.promoted = mode == QStringLiteral("progressive-promoted");
+    script.transforms = scripted.value(QStringLiteral("transforms")).toBool(false);
     job->worker = std::thread([job, script = std::move(script), on_dataset, on_terminal, callback_ctx] {
       progressiveWorker(job, script, on_dataset, on_terminal, callback_ctx);
     });

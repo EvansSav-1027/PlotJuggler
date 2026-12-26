@@ -10,6 +10,7 @@
 #include <QRectF>
 #include <QStringList>
 #include <QWidget>
+#include <cstdint>
 #include <functional>
 #include <list>
 #include <map>
@@ -96,6 +97,20 @@ class PlotWidgetBase : public QWidget {
   [[nodiscard]] virtual Range<double> getVisualizationRangeX() const;
   [[nodiscard]] virtual Range<double> getVisualizationRangeY(Range<double> range_x) const;
 
+  /// Fixed Y edges for every auto-fit (zoom out, vertical auto-zoom, the zoom-out extent and so the wheel-out clamp): a
+  /// set edge replaces the data's edge in getVisualizationRangeY; an unset one follows the data, kept a margin clear of
+  /// the fixed edge. Box zoom and pan stay free.
+  struct YLimits {
+    std::optional<double> min;
+    std::optional<double> max;
+    friend bool operator==(const YLimits&, const YLimits&) = default;
+  };
+  [[nodiscard]] const YLimits& yLimits() const noexcept {
+    return y_limits_;
+  }
+  /// Refuses (false, limits kept) a non-finite edge or min >= max: either would give Qwt an empty Y scale.
+  virtual bool setYLimits(YLimits limits);
+
   virtual void setModeXY(bool enable);
   [[nodiscard]] bool isXYPlot() const noexcept;
 
@@ -126,7 +141,10 @@ class PlotWidgetBase : public QWidget {
   // to the canvas shape (saving the widened axes would widen again at every load under another window shape);
   // otherwise currentBoundingRect().
   [[nodiscard]] QRectF requestedView() const;
-  [[nodiscard]] QRectF maxZoomRect() const noexcept;
+  // The zoom-out extent: the visible curves' data, fitted to the canvas shape for an XY plot keeping its ratio. It also
+  // bounds the magnifier's wheel-out. Recomputed here and at every replot when zoomLimitInputs() moved, so no path that
+  // changes data, visibility or shape has to announce it.
+  [[nodiscard]] QRectF maxZoomRect();
 
   [[nodiscard]] bool keepRatioXY() const noexcept;
   void setKeepRatioXY(bool active);
@@ -167,6 +185,9 @@ class PlotWidgetBase : public QWidget {
 
  signals:
   void curveListChanged();
+  // A curve's title changed while the curve list did not (a display qualifier came or went): views listing titles
+  // re-read them. Not a user edit and not a data change, so no zoom, demand or undo follows.
+  void curveTitlesChanged();
   void viewResized(const QRectF& rect);
   void dragEnterSignal(QDragEnterEvent* event);
   void dragLeaveSignal(QDragLeaveEvent* event);
@@ -177,9 +198,6 @@ class PlotWidgetBase : public QWidget {
   // Runs inside every replot, after the curves hold the window of the new axis scales and before the canvas paints:
   // the place to re-sample overlays that read the curves.
   virtual void beforeCanvasReplot() {}
-  // The X axis's label format changed (the date-time toggle, XY mode), just before the replot that shows it. The tick
-  // division may be unchanged, so scaleDivChanged does not announce it.
-  virtual void timeAxisFormatChanged() {}
   class QwtPlotPimpl;
 
   void setStyle(QwtPlotCurve* curve, CurveStyle style);
@@ -203,7 +221,6 @@ class PlotWidgetBase : public QWidget {
   [[nodiscard]] PlotPanner* panner1();
   [[nodiscard]] PlotPanner* panner2();
 
-  void updateMaximumZoomArea();
   // Whether any visible curve has samples to frame: the test the X-range fit applies per curve, which frames nothing
   // when it fails for all of them.
   [[nodiscard]] bool hasUsableCurveData() const;
@@ -226,6 +243,12 @@ class PlotWidgetBase : public QWidget {
 
  private:
   void refreshCanvasBackground();
+  void reconcileZoomLimits();
+  // Everything updateMaximumZoomArea() reads: the XY and keep-ratio modes, the canvas size when they fit to it, the
+  // fixed Y edges, and per curve its identity, visibility and data bounding rect. The Y fit reads each curve over an X
+  // range that holds its whole extent, which its bounding rect already gives.
+  [[nodiscard]] std::vector<std::uint64_t> zoomLimitInputs() const;
+  void updateMaximumZoomArea();
   // Replaces a failed GPU canvas with the raster QwtPlotCanvas and moves the magnifier, panners, zoomer and every
   // canvas event filter over, in their original order. No-op once the canvas is the raster one. Retries later while a
   // popup or modal widget is open, since the swap deletes the canvas.
@@ -239,7 +262,9 @@ class PlotWidgetBase : public QWidget {
   TimeLabelFormat time_label_format_ = TimeLabelFormat::kSeconds;    // requested by the host
   TimeLabelFormat applied_time_format_ = TimeLabelFormat::kSeconds;  // installed on the X axis
   QRectF max_zoom_rect_;
+  std::vector<std::uint64_t> zoom_limit_inputs_;  // zoomLimitInputs() at the last updateMaximumZoomArea()
   bool keep_aspect_ratio_ = false;
+  YLimits y_limits_;
   LineWidth line_width_ = LineWidth::kPoints10;
   int next_color_index_ = 0;
   // installHoverFilter() filters, re-installed on a replacement canvas.

@@ -30,6 +30,7 @@
 #include <variant>
 #include <vector>
 
+#include "exact_number.hpp"
 #include "nanoarrow/nanoarrow.h"
 #include "nanoarrow/nanoarrow.hpp"
 #include "pj_base/builtin/builtin_object.hpp"
@@ -101,9 +102,6 @@ std::atomic<IngestWarningHandler> g_ingest_warning_handler{nullptr};
   return index < kNames.size() ? kNames[index] : "unspecified";
 }
 
-// A numeric scalar in the widest carrier of its kind; every source value is exact in it.
-using ExactNumber = std::variant<int64_t, uint64_t, double>;
-
 [[nodiscard]] std::optional<ExactNumber> exactNumber(const PJ_scalar_value_t& value) {
   switch (static_cast<PrimitiveType>(value.type)) {
     case PrimitiveType::kFloat32:
@@ -129,40 +127,6 @@ using ExactNumber = std::variant<int64_t, uint64_t, double>;
     default:
       return std::nullopt;  // bool and string are never converted
   }
-}
-
-// `number` as T, or nullopt unless it converts exactly (no wrap, truncation or rounding).
-template <typename T>
-[[nodiscard]] std::optional<T> exactAs(const ExactNumber& number) {
-  return std::visit(
-      [](auto x) -> std::optional<T> {
-        using S = decltype(x);
-        if constexpr (std::is_integral_v<T> && std::is_integral_v<S>) {
-          return std::in_range<T>(x) ? std::optional<T>(static_cast<T>(x)) : std::nullopt;
-        } else if constexpr (std::is_integral_v<T>) {
-          // hi = 2^digits (= max + 1), exact in double for every integer width.
-          constexpr double hi = static_cast<double>(std::numeric_limits<T>::max() / 2 + 1) * 2.0;
-          constexpr double lo = std::is_signed_v<T> ? -hi : 0.0;
-          const bool ok = x >= lo && x < hi && x == std::trunc(x);  // false for NaN
-          return ok ? std::optional<T>(static_cast<T>(x)) : std::nullopt;
-        } else if constexpr (std::is_integral_v<S>) {
-          const T rounded = static_cast<T>(x);
-          const auto back = exactAs<S>(ExactNumber{static_cast<double>(rounded)});
-          return back == x ? std::optional<T>(rounded) : std::nullopt;
-        } else if constexpr (std::is_same_v<T, double>) {
-          return x;
-        } else {
-          if (std::isnan(x) || std::isinf(x)) {
-            return static_cast<T>(x);
-          }
-          if (std::fabs(x) > static_cast<double>(std::numeric_limits<T>::max())) {
-            return std::nullopt;
-          }
-          const T narrowed = static_cast<T>(x);
-          return static_cast<double>(narrowed) == x ? std::optional<T>(narrowed) : std::nullopt;
-        }
-      },
-      number);
 }
 
 // `value` re-encoded as `target` when it converts exactly; nullopt otherwise
@@ -684,6 +648,10 @@ struct WriteCore {
   // there with the same id (appendRecord() and appendArrowStream() create columns through ensureField() too), so a
   // plugin's cached handles still resolve after setTarget() swaps engines.
   DataEngine* secondary_engine = nullptr;
+  // Whether `secondary_engine` is the primary, as while paused. A new topic then takes its id from the primary, which
+  // also holds topics the pause buffer never saw (a loaded file's, a derived output's): an id from the pause buffer's
+  // own counter could name one of those.
+  bool mirror_is_primary = false;
   std::string last_error;
 
   struct DatasetTopicKey {
@@ -810,7 +778,11 @@ struct WriteCore {
     if (secondary_engine == nullptr) {
       return true;
     }
-    if (secondary_engine->getTopicStorage(topic_id) != nullptr) {
+    if (const TopicStorage* twin = secondary_engine->getTopicStorage(topic_id); twin != nullptr) {
+      if (twin->descriptor().dataset_id != dataset_id || twin->descriptor().name != topic_name) {
+        setError(fmt::format("topic id {} names another topic in the mirror", topic_id));
+        return false;
+      }
       return true;  // already mirrored
     }
     TopicDescriptor desc;
@@ -865,7 +837,15 @@ struct WriteCore {
     TopicDescriptor desc;
     desc.name = std::string(topic_name);
     desc.schema_id = 0;
-    auto tid_or = writer.registerTopic(source.id, std::move(desc));
+    Expected<TopicId> tid_or = PJ::unexpected(std::string());
+    if (mirror_is_primary && secondary_engine != nullptr) {
+      tid_or = secondary_engine->createTopic(source.id, desc);
+      if (tid_or.has_value()) {
+        tid_or = engine.createTopic(source.id, std::move(desc), *tid_or);
+      }
+    } else {
+      tid_or = writer.registerTopic(source.id, std::move(desc));
+    }
     if (!tid_or.has_value()) {
       setError(tid_or.error());
       return false;
@@ -1318,11 +1298,13 @@ struct WriteCore {
     return true;
   }
 
-  void flushPending() {
+  std::vector<TopicId> flushPending() {
     auto lock = engine.lockEngine();
-    for (const TopicId topic_id : writer.commitRows()) {
+    std::vector<TopicId> committed = writer.commitRows();
+    for (const TopicId topic_id : committed) {
       written_topics.insert(topic_id);
     }
+    return committed;
   }
 
   void finish() {
@@ -1606,13 +1588,26 @@ struct DatastoreToolboxHostState {
   // The datasets create_data_source made: the only ones whose topics the toolbox may describe.
   std::unordered_set<DatasetId> created;
 
+  // The plugin pushes on its own threads while the GUI thread drains it.
+  std::mutex object_written_mu;
+  std::unordered_set<uint32_t> object_written_topics;
+
   void setObjectError(std::string msg) {
     object_last_error = std::move(msg);
+  }
+
+  void markObjectWritten(uint32_t topic_id) {
+    const std::lock_guard lock(object_written_mu);
+    object_written_topics.insert(topic_id);
   }
 };
 
 struct DatastoreSourceObjectWriteHostState {
-  DatastoreSourceObjectWriteHostState(ObjectStore& s, DatasetId dataset) : target(&s), dataset_id(dataset) {}
+  DatastoreSourceObjectWriteHostState(ObjectStore& s, DatasetId dataset)
+      : primary(s), target(&s), dataset_id(dataset) {}
+  // Topics are registered here, whatever the target, so a handle names the same topic on both stores.
+  ObjectStore& primary;
+  ObjectStore* secondary = nullptr;
   // Atomic: pause/resume retargets the host between the primary and the secondary ObjectStore while the worker pushes.
   std::atomic<ObjectStore*> target;
   DatasetId dataset_id;
@@ -2186,6 +2181,7 @@ bool toolboxPushOwnedObject(
       propagateError(out_error, impl->object_last_error.c_str());
       return false;
     }
+    impl->markObjectWritten(topic.id);
     impl->object_last_error.clear();
     return true;
   } catch (const std::exception& e) {
@@ -2286,7 +2282,6 @@ bool sourceObjectRegisterTopic(
     propagateError(out_error, "out_handle must not be null");
     return false;
   }
-  auto* target = impl->target.load(std::memory_order_acquire);
   try {
     ObjectTopicDescriptor desc{};
     desc.dataset_id = impl->dataset_id;
@@ -2294,11 +2289,26 @@ bool sourceObjectRegisterTopic(
     desc.metadata_json = std::string(toStringView(metadata_json));
     // Find-or-register: a reload's refill re-registers the topics the first ingest created and keeps their
     // ObjectTopicIds; a metadata mismatch fails.
-    auto result = target->findOrRegisterTopic(desc);
+    auto result = impl->primary.findOrRegisterTopic(desc);
     if (!result) {
       impl->setError(result.error());
       propagateError(out_error, impl->last_error.c_str());
       return false;
+    }
+    // Mirrored with the primary's id (the stores' counters drift), so a push lands on whichever store is the target,
+    // and the resume's flush finds the paused entries a destination.
+    if (impl->secondary != nullptr && !impl->secondary->isTopic(*result, desc.dataset_id, desc.topic_name)) {
+      // A twin of this name under another id is stale: every secondary id comes from the primary, and the primary now
+      // gives the name `*result` (the old topic was trashed, and a mirror racing the trash recreated its twin).
+      if (const auto stale = impl->secondary->findTopic(desc.dataset_id, desc.topic_name); stale.has_value()) {
+        impl->secondary->removeTopic(*stale);
+      }
+      if (auto mirrored = impl->secondary->registerTopic(desc, *result); !mirrored) {
+        impl->setError(
+            "failed to mirror object topic '" + desc.topic_name + "' into the secondary store: " + mirrored.error());
+        propagateError(out_error, impl->last_error.c_str());
+        return false;
+      }
     }
     out_handle->id = result->id;
     impl->last_error.clear();
@@ -2718,6 +2728,7 @@ void DatastoreSourceWriteHost::setTarget(DataEngine* target) {
     next->secondary_engine = state_->secondary_engine;
   } else if (target == state_->secondary_engine) {
     next->secondary_engine = state_->primary_engine;
+    next->mirror_is_primary = true;
   } else {
     // Unknown target (an in-place dataset replace): no mirror.
     next->secondary_engine = nullptr;
@@ -2731,7 +2742,8 @@ void DatastoreSourceWriteHost::setSecondaryEngine(DataEngine* secondary) {
   // mirrors to whichever engine it does not write; nullptr disables mirroring.
   state_->secondary_engine = secondary;
   if (auto core = state_->core.load(std::memory_order_acquire)) {
-    core->secondary_engine = (&core->engine == state_->primary_engine) ? secondary : state_->primary_engine;
+    core->mirror_is_primary = &core->engine != state_->primary_engine;
+    core->secondary_engine = core->mirror_is_primary ? state_->primary_engine : secondary;
   }
 }
 
@@ -2762,6 +2774,7 @@ void DatastoreParserWriteHost::setTarget(DataEngine* target) {
     next->secondary_engine = state_->secondary_engine;
   } else if (target == state_->secondary_engine) {
     next->secondary_engine = state_->primary_engine;
+    next->mirror_is_primary = true;
   } else {
     next->secondary_engine = nullptr;
     state_->primary_engine = target;
@@ -2773,7 +2786,8 @@ void DatastoreParserWriteHost::setSecondaryEngine(DataEngine* secondary) {
   // As DatastoreSourceWriteHost::setSecondaryEngine().
   state_->secondary_engine = secondary;
   if (auto core = state_->core.load(std::memory_order_acquire)) {
-    core->secondary_engine = (&core->engine == state_->primary_engine) ? secondary : state_->primary_engine;
+    core->mirror_is_primary = &core->engine != state_->primary_engine;
+    core->secondary_engine = core->mirror_is_primary ? state_->primary_engine : secondary;
   }
 }
 
@@ -2795,8 +2809,22 @@ PJ_toolbox_host_t DatastoreToolboxHost::raw() noexcept {
   return PJ_toolbox_host_t{.ctx = state_.get(), .vtable = &kToolboxVTable};
 }
 
-void DatastoreToolboxHost::flushPending() {
-  state_->core.write.flushPending();
+std::vector<TopicId> DatastoreToolboxHost::flushPending() {
+  return state_->core.write.flushPending();
+}
+
+std::vector<ObjectTopicId> DatastoreToolboxHost::takeObjectWrittenTopics() {
+  std::unordered_set<uint32_t> written;
+  {
+    const std::lock_guard lock(state_->object_written_mu);
+    written.swap(state_->object_written_topics);
+  }
+  std::vector<ObjectTopicId> topics;
+  topics.reserve(written.size());
+  for (const uint32_t id : written) {
+    topics.push_back(ObjectTopicId{id});
+  }
+  return topics;
 }
 
 DatastoreSourceObjectWriteHost::DatastoreSourceObjectWriteHost(ObjectStore& store, DatasetId dataset_id)
@@ -2812,6 +2840,10 @@ PJ_object_write_host_t DatastoreSourceObjectWriteHost::raw() noexcept {
 
 void DatastoreSourceObjectWriteHost::setTarget(ObjectStore* target) noexcept {
   state_->target.store(target, std::memory_order_release);
+}
+
+void DatastoreSourceObjectWriteHost::setSecondaryStore(ObjectStore* secondary) noexcept {
+  state_->secondary = secondary;
 }
 
 DatastoreToolboxObjectReadHost::DatastoreToolboxObjectReadHost(ObjectStore& store)

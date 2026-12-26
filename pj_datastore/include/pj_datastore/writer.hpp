@@ -45,7 +45,7 @@ struct ColumnData {
     PJ::Span<const char> values;
   };
 
-  /// The alternative decides the StorageKind.
+  /// The alternative must be the column's StorageKind (appendColumns() refuses another).
   using Data = std::variant<
       PJ::Span<const float>,     // kFloat32
       PJ::Span<const double>,    // kFloat64
@@ -123,14 +123,19 @@ class DataWriter {
   /// Columns not set in the row become null. Errors when no row was begun.
   [[nodiscard]] PJ::Status finishRow(PJ::TopicId topic_id);
 
-  /// T: float, double, int32_t, int64_t, uint64_t, bool, std::string_view.
+  /// T: float, double, int32_t, int64_t, uint64_t, bool, std::string_view. Stored as the column's type, exact or null,
+  /// as TopicChunkBuilder::set() describes. An unknown column index drops the value.
   template <typename T>
   void set(PJ::TopicId topic_id, std::size_t col_index, T value);
 
   void setNull(PJ::TopicId topic_id, std::size_t col_index);
 
   // ---- Bulk column append ----
-  /// Columns aligned with `timestamps`; splits into chunks as needed.
+  /// Columns aligned with `timestamps`; splits into chunks as needed. Errors, writing nothing, for a row in progress on
+  /// the topic, a column the topic does not have (a column another writer added since this writer's builder was made
+  /// counts as one), a column given twice, data whose alternative is not the column's StorageKind, or string offsets
+  /// that decrease or end past the bytes. Errors after writing the batches before it when the topic's layout changes
+  /// between two of its chunks.
   [[nodiscard]] PJ::Status appendColumns(
       PJ::TopicId topic_id, PJ::Span<const PJ::Timestamp> timestamps, PJ::Span<const ColumnData> columns);
 
@@ -138,6 +143,8 @@ class DataWriter {
   /// Stores the column layout at once, so the topic can feed a transform before any data is committed.
   [[nodiscard]] PJ::Expected<ScalarSeriesHandle> registerScalarSeries(
       PJ::DatasetId dataset_id, std::string_view topic_name, PJ::NumericType value_type);
+  /// `value` is stored as the series' declared type: a float series takes the nearest value it holds (null only for a
+  /// finite value beyond its range), an integer series the exact value or null.
   void appendScalar(const ScalarSeriesHandle& handle, PJ::Timestamp t, PJ::NumericValue value);
 
   // ---- Dynamic column addition ----

@@ -110,12 +110,14 @@ ToolRegistry::ToolRegistry() {
 
   add(
       {"wait_for",
-       "Wait for a live series to cross a threshold: returns the first sample that ARRIVES AFTER this call "
-       "and satisfies 'comparison' against 'threshold' (its value and display time), or fails after "
-       "'timeout_s'. For watching a stream; samples already loaded do not count (read_series finds those).",
+       "Wait for a live series to cross 'threshold' by 'comparison': returns the first sample ARRIVING AFTER "
+       "this call (value and display time), or fails after 'timeout_s'. Samples already loaded do not count "
+       "(read_series finds those). until=derived_settled waits instead for derived series to catch up with a load.",
        {{"type", "object"},
         {"properties",
          {{"series", {{"type", "string"}, {"description", "one topic/field path"}}},
+          {"until",
+           {{"type", "string"}, {"enum", json::array({"derived_settled"})}, {"description", "instead of series"}}},
           {"comparison",
            {{"type", "string"},
             {"enum", json::array({">", "<", ">=", "<="})},
@@ -127,7 +129,7 @@ ToolRegistry::ToolRegistry() {
             {"maximum", kMaxWaitForTimeoutS},
             {"default", kDefaultWaitForTimeoutS},
             {"description", "seconds to wait for it"}}}}},
-        {"required", json::array({"series", "comparison", "threshold"})}},
+        {"required", json::array()}},
        &waitForTool});
 
   add(
@@ -151,6 +153,7 @@ ToolRegistry::ToolRegistry() {
           {"body",
            {{"type", "string"}, {"description", "scalar: return ...; object: reads inputs[..], returns table"}}},
           {"global", {{"type", "string"}, {"description", "scalar only"}}},
+          {"join", {{"type", "string"}, {"description", "scalar only; as in create_derived_series"}}},
           {"buckets", {{"type", "integer"}, {"minimum", 1}, {"maximum", kMaxPoints}, {"description", "scalar only"}}},
           {"outputs", {{"type", "array"}, {"items", {{"type", "string"}}}, {"description", "object only, required"}}},
           {"at_s", {{"type", "number"}, {"description", "object: instant, display seconds"}}},
@@ -174,7 +177,7 @@ ToolRegistry::ToolRegistry() {
   add(
       {"create_derived_series",
        "Create a derived timeseries computed live from its inputs. Each sample sees "
-       "'value' (first input), 'v1'..'vN' (further inputs, in order), and 'time' (seconds). Use "
+       "'value' (first input), 'v1'..'vN' (further inputs, in order), and 'time' (s from pj.time_origin). Use "
        "'expression' for a stateless formula ('value * 2'); for stateful transforms like a "
        "derivative, use 'global' (runs once, persistent locals) + 'body' (statements ending in "
        "return; no value suppresses the sample). For Python or a script class: add_script_series; a "
@@ -195,19 +198,23 @@ ToolRegistry::ToolRegistry() {
           {"expression", {{"type", "string"}, {"description", "stateless Luau expression over value/v1../time"}}},
           {"body", {{"type", "string"}, {"description", "Luau statements ending in return (overrides expression)"}}},
           {"global", {{"type", "string"}, {"description", "Luau run once; its locals persist across samples"}}},
-          {"output_type", {{"type", "string"}, {"description", "'string': text labels (State Transitions)"}}}}},
+          {"output_type", {{"type", "string"}, {"description", "'string': text labels (State Transitions)"}}},
+          {"join",
+           {{"type", "string"},
+            {"description",
+             "'hold': one sample per sample of the first input, the others held at their newest value at or before "
+             "it"}}}}},
         {"required", json::array({"name", "inputs"})}},
        &createDerivedSeries});
 
   add(
       {"create_derived_object",
-       "Install a live on-demand computation over object topics (point clouds, scene entities...) — "
-       "evaluated on request, not eagerly per sample like create_derived_series. 'body' reads "
-       "inputs[\"<topic>\"] and returns a table of the declared 'outputs' ([\"name:type\", …]). Without "
-       "'pin_at_s' it stays live for a later consumer (e.g. scene_view) to query; with 'pin_at_s' it is "
-       "a FINDING, evaluated once at that display-seconds instant and kept (shown under "
-       "<plugin>/<name>/…). Either way this call also evaluates it once itself and returns that first "
-       "bundle. Saved in layouts. Undo protection is verified when supported; failure is reported.",
+       "Install a live on-demand script over scalar or object topics (point clouds, scene entities, "
+       "frame transforms...). 'body' reads inputs[\"<topic>\"] and returns a table of 'outputs' "
+       "([\"name:type\", …]). 'kFrameTransforms' outputs (pj.tf.new()) feed the dataset's live TF tree "
+       "immediately (use pin_at_s + static=true for /tf_static). Other types stay live on demand, or "
+       "pin as a finding at 'pin_at_s' (display s). Evaluates once and returns that first bundle. "
+       "Saved in layouts.",
        {{"type", "object"},
         {"properties",
          {{"name", {{"type", "string"}, {"description", "name of the new node"}}},
@@ -296,8 +303,8 @@ ToolRegistry::ToolRegistry() {
       {"playback",
        "Drive the transport: the time cursor, shared by every plot. action: 'state' (read it), "
        "'play', 'pause', 'seek' (to 'time_s'), 'rate' (to 'rate'; 1.0 = real time). Every call returns the whole state "
-       "- playing, current_time_s, range "
-       "{min_s, max_s}, rate - so a clamped seek shows where the cursor actually landed. Times are "
+       "(playing, current_time_s, range "
+       "{min_s, max_s}, rate): a clamped seek shows where the cursor landed. Times are "
        "DISPLAY-AXIS SECONDS, the numbers on the plot X axes: a feature found in read_series "
        "buckets sits at stats.t_start_display_s + bucket.t.",
        {{"type", "object"},
@@ -322,9 +329,9 @@ ToolRegistry::ToolRegistry() {
        "when you close yours. Your tabs are saved with the layout and stay out of the user's undo/redo.\n"
        "action: 'create' (optional 'tab' name and 'title') | 'add'/'remove' ('curves', topic/field "
        "paths) | 'zoom' ('start_s'..'end_s' display-axis seconds; omit both to fit) | 'focus' (bring it "
-       "forward, e.g. before a screenshot) | 'close' | 'list'. Every action answers with the tab as the host holds it, "
-       "so a curve that did not "
-       "land shows as missing instead of being reported as drawn. A series you made with "
+       "forward, e.g. before a screenshot) | 'close' | 'list'. Every action answers with the tab as the host holds it: "
+       "a curve that did not "
+       "land shows as missing. A series you made with "
        "create_derived_series is addressable here as 'name/value'.",
        {{"type", "object"},
         {"properties",

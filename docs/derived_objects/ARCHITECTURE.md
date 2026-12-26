@@ -177,7 +177,13 @@ they share (which objects enter a script and at what stamp, the output binding, 
   field access (doing so makes a loop over a list O(N²)).
 - **Producible outputs:** an output declaration accepts only the object types a script can produce: `producible()` in
   `pj_scripting/src/script_contract.cpp` accepts every type with an SDK field table (`sdk::describe`) except
-  `kVideoFrame` (an input only) and `kFrameTransforms` ("Known gaps").
+  `kVideoFrame` (an input only). All `kFrameTransforms` outputs — both unpinned timeline trajectories and pinned
+  `/tf_static` findings — are owned and materialized into `ObjectStore` and `TransformService` by `TfRunner`
+  (`pj_runtime/include/pj_runtime/TfRunner.h`, owned by `OnDemandService`, `transforms()`), sharing `MaterializeQueue`
+  with `SeriesRunner` under one session-wide `kMaxRunningChunks = 1` cap (`ResultHistory` never manages
+  `kFrameTransforms` topics). A streamed dataset's TF topics keep the stream's buffer window (`TfRunner::setRetention`,
+  every ingest tick), within the live streams' shared object memory budget; invalidating several nodes rebuilds each
+  dataset's TF once; `SessionManager::derivedSettled` stays false until the queue is idle.
 - **Cloud presets and the voxel builder:** `pj.cloud.new{preset, frame_id}` builds a cloud of PCL's point types (xyz,
   xyzi, xyzrgb) by name and type (PCL itself is not a dependency), in 16-byte records whose colour is PJ4's canonical
   `rgb` (R, G, B, 255 by address); `cloud:downsample(voxel_size)` keeps one centroid per occupied cube as an xyz
@@ -388,6 +394,18 @@ Results are written into the `ObjectStore`, and each derived topic's window is a
   `SeriesRunner`'s FIFO, outside the budget's line, each chunk ending on `GridRunner::kRowsMaxMillis` (checked between
   instants). So the playhead waits for at most one chunk, plus one evaluation per plugin instance. Both caps exist
   because there is no per-run reservation ("Known gaps").
+- **The incremental engine advances in time slices on the GUI thread** where a long replay would stall it: a new
+  transform's first replay, and a file load's flush (`DataProcessorService::advanceSliced`, from
+  `SessionManager::publishDatasetRows`). One `kMaterializationSliceBudget` slice runs inline, the rest on later
+  event-loop turns, nodes in topological order. A slice's budget counts from when it holds the `DataEngine` lock, so a
+  loader's commit waits at most one slice. A multi-input node steps only once nothing upstream of it has work left.
+  Every other advance (a stream's tick, end and resume, a filter's install, a preview) leaves the derived outputs
+  current when it returns, so the streaming order below holds. The details are in `pj_runtime/docs/ARCHITECTURE.md`
+  "Sliced flush advance".
+- **Settled:** no node has slice work left (`SessionManager::derivedSettled`, `derivedSettledChanged`). A load's
+  terminal does not imply it: what reads derived outputs after a load (the producer contract's filter check,
+  `--exit-after-layout`, MCP `get_status` and `wait_for`, the browser filter probe) waits for it, and a completed
+  load's progress row keeps running until then.
 - **Native operations release the GIL** while they work on C++ data, so a native call on the Python lane never blocks
   GUI-thread Python work. The audit guard and the allocation cap are per thread, and no lock is held across a call.
 
@@ -554,6 +572,17 @@ clear the user's redo (an agent's evaluation removes its preview after every run
 the node. Calls made while a restore applies belong to that restore. Headless sessions have no history and pass no
 callback.
 
+**Filters and transforms at a merge.** `SessionManager::mergeDatasets` first refuses what the engine would refuse,
+so a refused merge changes nothing. Before the fold, `DataProcessorService::detachProcessorsOf` removes every processor
+reading a consumed dataset, directly or through another processor, previews included, so none reads a topic the merge
+retires and no output folds into the anchor as plain data. After the fold and the replay of the anchor's own
+processors over its merged topics, `reattachProcessors` installs the persistent ones again where their data is now
+(`DataEngine::mergeDestination`), each input found by its topic and field name, producers first, so they recompute
+over the merged rows and a save writes them bound to the anchor. Previews are removed, not restored. Of filters
+with one output name, the anchor's own wins (as for marker rules), then the earliest source's. Every
+entry not installed is reported as a warning `Diagnostic`. Marker rules move with
+`BatchEngine::remapGeneratorsToAnchor`.
+
 **On-demand recipes through the dataset life cycle.**
 - Before a reload, a merge (the anchor and every source), an eviction of object topics and a clear, and again when a
   rollback restores the data, `SessionManager::suspendOnDemand` moves the dataset's epoch, drops its nodes' results
@@ -697,7 +726,9 @@ A numeric output of a function with object inputs can be a plottable series, com
   - The ingest announcement (`SessionManager::notifyIngest`) names every topic and is never skipped, because its
     `live` flag alone drives the object-only docks.
   - While paused, writes land in the secondary engine and no processor advances. Resuming catches up every topic over
-    the whole paused tail before the re-trim.
+    the whole paused tail before the re-trim, in every dataset the merge reached, and announces the merge as live. A
+    stream that ended during the pause has no session left: its merged rows get that live announcement, then its end
+    again, so its on-demand series compute their tail past the merged rows.
 - **On-demand at the live edge.** A live announcement first runs `OnDemandService::followLiveEdge` for each dataset it
   names (the datasets of its ids, and the one a streaming tick names, since a dataset of object topics only lists no
   ids). A demanded node is requested at its live edge (`liveEdgeOf`: the newest stamp among its raw inputs, its
@@ -836,7 +867,8 @@ the path it covers.
 |---|---|---|
 | GUI cost of an on-demand request | `requestAt` 4.8-8.0 µs cold, 0.4 µs warm over a lazily stored 260k-point cloud, independent of its size; a playhead tick through `AppSession` 6.9-14.1 µs cold, 0.8 µs warm | `NodeSchedulerBench.RequestAtGuiCostFor260kCloud`, `EngineFreezeBench.OnDemandColdAndWarm` |
 | GUI wait of a bounded marker create, and of a transform's first replay slice | 8 ms each (`BatchEngine::kCreateBudget`, `DataProcessorService::kMaterializationSliceBudget`) | |
-| GUI freeze over 500k rows | a transform: 8.3 ms per slice (worst stall 15 ms); a layout load's marker create: 8.0 ms max slice for a heavy rule over an in-memory copy, 15.5 ms through the production resolver's staging copy; a marker re-run after an input change: 14.8 ms max slice, nearly all the resolver's staging copy | `EngineFreezeBench` (`pj_runtime/tests/engine_freeze_bench_test.cpp`) |
+| GUI stall of a file load's flush with eager filters | 8.3-9.5 ms worst over 100 topics x 1e5 / 1e6 rows and 10 / 50 filters (whole advance per flush: 0.45-2.4 s); the 1e6, 50-filter load ends in 10.2 s and settles 42 s later | `pj_runtime/docs/TECHNICAL_NOTES.md` "A load's flush advance" |
+| GUI freeze over 500k rows | a transform: 8.3 ms per slice (worst stall 15 ms); a layout load's marker create: 10 ms max slice through the production resolver, whose staging copy alone takes 7.0-7.2 ms; a marker re-run after an input change: 10.2-10.5 ms max slice (Release build, cores 0-9) | `EngineFreezeBench` (`pj_runtime/tests/engine_freeze_bench_test.cpp`) |
 | Series chunk | `SeriesRunner::kInstantsPerChunk` (64) instants, ending on `GridRunner::kRowsMaxMillis` (100 ms); rows announced at most every 66 ms (`kAnnounceInterval`); at most `kMaxRunningChunks` (1) chunk in the runner | |
 | Series replay GUI cost | 8-12 µs per row, longest event-loop pass about 65 µs, over 400 clouds of 24k points | `SeriesRunnerBench.ReplayOver400Clouds` |
 | Result budgets | ring 256 MiB (serialized), compute cache 256 MiB (decoded), each node's window ±30 s around its cursor (`ResultHistory::Limits`) | |
@@ -862,7 +894,7 @@ Each recipe lists the files, the tests and the pitfalls. Write the failing test 
 
 **Add a script output type.**
 1. The type needs an SDK field table: `producible()` (`pj_scripting/src/script_contract.cpp`) accepts any type
-   `sdk::describe` knows, except `kVideoFrame` and `kFrameTransforms`. No table means an SDK release first, then a pin
+   `sdk::describe` knows, except `kVideoFrame`. No table means an SDK release first, then a pin
    bump.
 2. A native builder in `pj_scripting/src/native/` that charges its `MemoryReservation` before it allocates and is spent
    by `finish()` (the pattern of `point_cloud_builder.h`, `voxel_grid_ops.h`).
@@ -921,8 +953,10 @@ Each recipe lists the files, the tests and the pitfalls. Write the failing test 
 
 **Engines and scheduling**
 - The incremental engine runs on the GUI thread, under the `DataEngine` lock, in `kMaterializationSliceBudget` slices
-  for a replay: a slow transform or filter costs the GUI up to a slice per event-loop pass (worst stall about 15 ms
-  over 500k rows). Upgrade: move it onto the pool, after measuring a case that needs it.
+  for a create and a load's flush: a slow transform or filter costs the GUI up to a slice per event-loop pass ("Reference
+  numbers"). The whole-dataset replays of a reload's end, a merge and an undo (`recomputeBatch`), a multi-input node's
+  replay and a load whose rows arrive out of time order (its readers regress and replay at each flush) still run
+  undeadlined under one lock. Upgrade: move it onto the pool, after measuring a case that needs it.
 - Python filters take the GIL on the GUI or commit thread without a bound (`python_engine.cpp`: inspect, create,
   `calculate`, teardown): a Python on-demand run holding the GIL delays a filter call on the GUI thread, and the
   reverse. Upgrade: route filter calls through the Python helper thread.
@@ -940,7 +974,7 @@ Each recipe lists the files, the tests and the pitfalls. Write the failing test 
   wasted run before that node converges.
 - A batch run that waits for room and is refreshed keeps one pending request, so it may capture its inputs once more
   than needed.
-- The batch staging copy stays on the GUI thread: 13-16 ms for a 500k-row series ("Reference numbers"). Upgrade: stage
+- The batch staging copy stays on the GUI thread: 7 ms for a 500k-row series ("Reference numbers"). Upgrade: stage
   on the worker, after measuring a case that needs it.
 - A plugin's marker create runs its first run to completion on the GUI thread (no opt-in non-blocking flag on the v2
   create), and a v2 marker create takes no typed `scope` (the `{"scope":"all"}` params and `__global__` key carry it).
@@ -962,8 +996,7 @@ Each recipe lists the files, the tests and the pitfalls. Write the failing test 
   No production path writes there.
 
 **Inputs and outputs**
-- Frame-transform outputs are not producible: a derived TF topic would have to feed the dataset's buffer through the
-  ingest tap. Video frames are inputs only.
+- Video frames are inputs only.
 - A recipe needs at least one input: a zero-source (purely procedural) function is refused.
 - A window evaluation over a raw string input is refused, naming it: `GridRunner`'s scalar change lookup reads numeric
   series only. An instant is evaluated, and a series computes (its clock never takes a side input's changes). Upgrade:

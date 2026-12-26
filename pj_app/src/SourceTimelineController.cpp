@@ -82,13 +82,20 @@ SourceTimelineController::SourceTimelineController(Timeline* widget, AppSession*
     colors_.clear();  // ids are re-minted
     rebuildTracks();
   });
+  // A dataset's own extent can change while the catalog and the playback range stay as they were (another dataset
+  // spans it): rows a load publishes after its topics were listed, a reload into less data, or an in-place data clear.
+  // Rebuilt when the load ends, on clear, and when a refill closes: refillClosed comes once the refill is no longer
+  // open, so the extent AppSession held through it no longer counts.
+  connect(&sessions, &SessionManager::refillClosed, this, [this](DatasetId) { rebuildTracks(); });
+  connect(&sessions, &SessionManager::datasetDataCleared, this, [this](DatasetId) { rebuildTracks(); });
+  connect(&sessions, &SessionManager::ingestEnded, this, [this](IngestToken, IngestOutcome) { rebuildTracks(); });
   connect(&sessions, qOverload<PJ::DatasetId>(&SessionManager::displayOffsetChanged), this, [this](DatasetId) {
     updateTrackOffsets();
     scheduleRangeRecompute();
   });
   connect(&sessions, qOverload<>(&SessionManager::displayOffsetChanged), this, [this, &sessions]() {
-    // The global frame ("Use time offset") moves the labels, playhead and range, never the bars; MainWindow
-    // re-seeds the playhead and range.
+    // The global frame ("Use time offset") moves the labels, playhead and range, never the bars; AppSession
+    // shifts the playhead and recomputes the range.
     widget_->setTimeFrameOffsetNs(sessions.globalTimeReference());
     widget_->setAbsoluteTimeLabels(!sessions.useTimeOffset());
     updateTrackOffsets();
@@ -97,8 +104,8 @@ SourceTimelineController::SourceTimelineController(Timeline* widget, AppSession*
   // The coarse cursor, as the playback slider: see TimelineWidget::onEngineTimeChanged.
   connect(&playback, &PlaybackEngine::coarseTimeChanged, this, [this](double time) { widget_->setPlayhead(time); });
   connect(&playback, &PlaybackEngine::rangeChanged, this, [this](double min, double max) {
-    // The only signal covering all data growth: object entries fire neither itemsAdded (after a topic's first) nor
-    // samplesIngested. The frame offset goes first: a load moves the global reference, and a stale offset would
+    // Data growth that moves the range, object entries included: they fire neither itemsAdded (after a topic's first)
+    // nor samplesIngested. The frame offset goes first: a load moves the global reference, and a stale offset would
     // strand the needle.
     widget_->setTimeFrameOffsetNs(session_->sessionManager().globalTimeReference());
     widget_->setDisplayRange(min, max);

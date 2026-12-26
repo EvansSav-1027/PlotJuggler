@@ -1,7 +1,7 @@
 # pj_custom_widgets architecture
 
 How the module works today. Per-method contracts live in the headers; the module's invariants are in
-[../CLAUDE.md](../CLAUDE.md).
+[../AGENTS.md](../AGENTS.md).
 
 A Custom Widget panel is a dock whose content is a Qt widget created by a Widget plugin (the SDK family `Widget`, ABI
 in `pj_plugins/widget_protocol`). The module owns what the host does for such a panel: wiring series to the widget's
@@ -64,8 +64,9 @@ them (drag and drop, or `setBinding` from the side panel).
   not replace each other on a normal input.
 - **Kinds.** A number input accepts plottable scalar series, a text input string series, an object input object topics
   (`kindOfKey`). A drop that wires nothing tells the user why (`showDropRejected`, opened with `show()` so the drop
-  handler does not nest an event loop); unknown keys stay silent. Object drops hover-check through
-  `IDataWidget::canAcceptObjectTopic`.
+  handler does not nest an event loop); unknown keys stay silent. `CustomWidgetDockWidget` inherits
+  `IDataWidget::canAcceptObjectTopic`'s default (`true`) and checks compatibility on drop in `tryAcceptObjectTopic()`,
+  reporting via `showDropRejected` if no object input matches.
 
 ## Delivering values
 
@@ -146,6 +147,9 @@ One fixed tag, `CustomWidget`, with attributes `plugin`, `type`, `plugin_version
   `SessionManager::datasetSourcePathChanged` while any wire is pending: an object wire resolves its dataset by source
   path, which an asynchronous file load registers only at commit, after the topic and its entries exist, and no catalog
   change reports it.
+- A resolved wire whose data a removal takes turns pending too (`WidgetBindings::revalidate`), so it binds again when
+  the same source returns. "Remove all Datasets" drops every wire instead, resolved or pending (`discardAllDataReferences`): it is a
+  restart, and no wire binds after a fresh start.
 - A saved dataset id that no `DatasetId` can hold decays to an unqualified identity instead of wrapping into another
   dataset.
 - Loading a `<CustomWidget>` element always succeeds, including when the plugin is missing; the element is then written
@@ -212,8 +216,8 @@ browser).
 
 `CustomWidgetDockWidget`: `setActiveWidgetsMarker`, `setDiagnosticSink`, `setPlaybackTimeMappers`, `bindToWidget`,
 `inputs()`, `bindings()`, `setBinding` (`WidgetBindings::kNewSlot` appends), `canBind` (what the side panel's series
-chooser offers), `removeBinding`, `settingsDeclarations()`, `settingsJson()`, `applySettings`, `isMissing()` /
-`missingReason()`, `displayedTopics()`, `pendingDemands()`; signals `bindingsChanged`, `inputsChanged`,
+chooser offers), `removeBinding`, `discardAllDataReferences`, `settingsDeclarations()`, `settingsJson()`, `applySettings`,
+`isMissing()` / `missingReason()`, `displayedTopics()`, `pendingDemands()`; signals `bindingsChanged`, `inputsChanged`,
 `workspaceChanged`. The picker, the side panel (wire table, settings form) and the icon belong to `pj_app`.
 
 ## Tests

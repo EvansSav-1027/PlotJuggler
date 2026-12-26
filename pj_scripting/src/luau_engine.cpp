@@ -20,6 +20,7 @@
 #include "lua.h"
 #include "luacode.h"
 #include "lualib.h"
+#include "luau_int64.h"
 #include "luau_sandbox_state.h"
 #include "pj_scripting/script_engine.h"
 
@@ -48,6 +49,23 @@ std::string stringField(lua_State* L, int table_idx, const char* key, const std:
   if (lua_isstring(L, -1)) {
     out = lua_tostring(L, -1);
   }
+  lua_pop(L, 1);
+  return out;
+}
+
+// The class's `join` setting: only a string counts, so a class that keeps a number or a function under that name is
+// read as having none.
+std::string joinField(lua_State* L, int table_idx) {
+  lua_rawgetfield(L, table_idx, "join");
+  std::string out = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "exact";
+  lua_pop(L, 1);
+  return out;
+}
+
+// A field that is a number, not a string that reads as one; else 0.
+double numberOnlyField(lua_State* L, int table_idx, const char* key) {
+  lua_rawgetfield(L, table_idx, key);
+  const double out = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : 0.0;
   lua_pop(L, 1);
   return out;
 }
@@ -228,14 +246,32 @@ std::string readParameters(lua_State* L, int class_idx, std::vector<ParamSpec>& 
   return {};
 }
 
+// Sets the filter's `pj` global, a read-only table that gains `time_origin` when the node publishes it, and returns a
+// ref to it: the instance writes through the ref, so a script that rebinds the global does not redirect the write. It
+// must exist before the module loads, or a `pj.time_origin` read in the script fails on a nil `pj`.
+int installFilterPj(lua_State* L) {
+  registerInt64(L);
+  lua_createtable(L, 0, 1);
+  lua_setreadonly(L, -1, true);
+  lua_pushvalue(L, -1);
+  lua_setglobal(L, "pj");
+  const int ref = lua_ref(L, -1);
+  lua_pop(L, 1);
+  return ref;
+}
+
 // Compiles `source` and runs its main chunk, leaving the module value on top of `L`; returns the error, else empty.
 std::string loadModule(lua_State* L, BudgetState* budget, const std::string& source) {
   if (source.size() > kMaxSourceBytes) {  // luau_compile runs on the host heap, outside the VM cap
     return "filter source exceeds the size limit";
   }
+  // `pj` chains stay lazily indexed: with safeenv on, Luau would otherwise fold `pj.time_origin` into a constant
+  // resolved once at load, before the node publishes it.
+  static constexpr const char* const kMutableGlobals[] = {"pj", nullptr};
   lua_CompileOptions opts = {};
   opts.optimizationLevel = 1;
   opts.debugLevel = 1;  // line info for error messages
+  opts.mutableGlobals = kMutableGlobals;
   std::size_t bc_size = 0;
   char* bc = luau_compile(source.c_str(), source.size(), &opts, &bc_size);
   if (bc == nullptr) {
@@ -271,6 +307,9 @@ std::string readClassMetadata(lua_State* L, FilterClass& fc) {
   fc.description = stringField(L, idx, "description");
   fc.version = stringField(L, idx, "version");
   fc.output_kind = stringField(L, idx, "output", "double");
+  fc.join = joinField(L, idx);
+  fc.clock_input = numberOnlyField(L, idx, "clock_input");
+  fc.max_age = numberOnlyField(L, idx, "max_age");
   return readParameters(L, idx, fc.parameters);
 }
 
@@ -306,12 +345,13 @@ std::string readClassMetadata(lua_State* L, FilterClass& fc) {
 class LuauInstance final : public FilterInstance {
  public:
   LuauInstance(
-      lua_State* L, int calc_ref, int reset_ref, int self_ref, bool calc_self, bool reset_self,
+      lua_State* L, int calc_ref, int reset_ref, int self_ref, int pj_ref, bool calc_self, bool reset_self,
       std::unique_ptr<BudgetState> budget, std::uint64_t call_fuel, bool text_output)
       : L_(L),
         calc_ref_(calc_ref),
         reset_ref_(reset_ref),
         self_ref_(self_ref),
+        pj_ref_(pj_ref),
         calc_self_(calc_self),
         reset_self_(reset_self),
         budget_(std::move(budget)),
@@ -467,6 +507,23 @@ class LuauInstance final : public FilterInstance {
     return r;
   }
 
+  void setTimeOrigin(std::int64_t origin_ns) override {
+    if (failed_) {
+      return;
+    }
+    const int base = lua_gettop(L_);
+    try {  // outside a protected call, Luau reports out of memory by throwing
+      lua_getref(L_, pj_ref_);
+      lua_setreadonly(L_, -1, false);
+      pushInt64(L_, origin_ns);
+      lua_setfield(L_, -2, "time_origin");
+      lua_setreadonly(L_, -1, true);
+    } catch (const std::exception&) {
+      fail("out of memory setting pj.time_origin");
+    }
+    lua_settop(L_, base);
+  }
+
   void reset() override {
     if (failed_ || reset_ref_ == LUA_NOREF) {
       return;
@@ -549,6 +606,7 @@ class LuauInstance final : public FilterInstance {
   int calc_ref_ = LUA_NOREF;
   int reset_ref_ = LUA_NOREF;
   int self_ref_ = LUA_NOREF;  // the instance table, passed as self iff a method came from the class metatable
+  int pj_ref_ = LUA_NOREF;    // the `pj` table installFilterPj made
   bool calc_self_ = false;
   bool reset_self_ = false;
   std::unique_ptr<BudgetState> budget_;  // outlives L_: the destructor body closes the state first
@@ -575,6 +633,7 @@ class LuauEngine final : public ScriptEngine {
       }
     } closer{L};
 
+    (void)installFilterPj(L);  // the module's top level sees the same globals as an instance's
     if (std::string err = loadModule(L, &budget, source); !err.empty()) {
       return PJ::unexpected(err);
     }
@@ -647,6 +706,7 @@ class LuauEngine final : public ScriptEngine {
       }
     } closer{L, &keep};
 
+    const int pj_ref = installFilterPj(L);
     if (std::string err = loadModule(L, budget.get(), klass.source); !err.empty()) {
       return PJ::unexpected(err);
     }
@@ -733,7 +793,7 @@ class LuauEngine final : public ScriptEngine {
     // Construct the owning instance first and disarm the Closer after: if the allocation throws the Closer still
     // closes L.
     auto instance = std::unique_ptr<FilterInstance>(new LuauInstance(
-        L, calc_ref, reset_ref, self_ref, calc_self, reset_self, std::move(budget), limits_.call_fuel,
+        L, calc_ref, reset_ref, self_ref, pj_ref, calc_self, reset_self, std::move(budget), limits_.call_fuel,
         klass.textOutput()));
     keep = true;
     return instance;

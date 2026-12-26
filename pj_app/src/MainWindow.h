@@ -52,7 +52,6 @@
 
 class QAction;
 class QLabel;
-class QButtonGroup;
 class QCloseEvent;
 class QDragEnterEvent;
 class QDragMoveEvent;
@@ -77,14 +76,13 @@ class FixedFrameMemory;
 
 namespace PJ {
 
-class TransformService;
-
 class AppSession;
 struct CatalogItem;
 struct CustomTopicDeleteRefusal;
 struct DerivedDiagnostic;
 struct DerivedSnapshot;
-class CurveEditor;
+class PlotConfigPanel;
+class StateTransitionsConfigPanel;
 class DerivedObjects;
 class DiagnosticHistory;
 class DiagnosticsDialog;
@@ -147,6 +145,7 @@ class MainWindow : public QMainWindow {
   friend class MainWindowViewportReframeTestPeer;
   friend class MainWindowPluginViewsTestPeer;
   friend class MainWindowHistoryTestPeer;
+  friend class RightPanelPagesTestPeer;
   friend class MainWindowPanelGeometryTestPeer;
   friend class MainWindowLayoutImportTestPeer;
   friend class MainWindowMarkerGeneratorTestPeer;
@@ -350,6 +349,9 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] static bool usesCustomFrame();
 
   // --- Agent control: the services and actions the MCP server (src/mcp/) drives. ---
+  // Runs the runtime audits (RuntimeAudit.h) when they are on; `where` names the point in the report. A no-op
+  // otherwise. Each point is one where the audited invariants must hold: the GUI thread is idle between steps.
+  void auditInvariants(const QString& where) const;
 
   // Before deleting `removed_topics`: finds the transforms depending on them transitively, asks, and on
   // confirmation removes them and their Custom Topics entries, then runs `proceed` (at once when nothing
@@ -364,7 +366,9 @@ class MainWindow : public QMainWindow {
       dialog_presenter::DialogWatch on_dialog = {});
 
   // No prompt: the caller has confirmed and removed the dependent derived series. Re-seeds playback (unless a
-  // stream is live) and resets undo once for the batch.
+  // stream is live) and resets undo once for the batch. Removing the last dataset is no different: what waits for a
+  // source that is not loaded (a layout's curves for a stream not started yet) keeps waiting, and only
+  // removeAllDatasets() drops it.
   void removeDatasets(const QList<DatasetId>& dataset_ids);
 
   // Reloads `dataset_id` from its file with the plugin and config recorded at its load. `policy` overrides the
@@ -441,6 +445,8 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] quint64 nextLayoutLoad() const {
     return layout_loads_ + 1;
   }
+  // One layout load and its single settle (LayoutRestoreSession.h).
+  class LayoutRestoreSession;
   // A layout load has not settled yet: a progressive restore waiting for its data, or a browser pick or URL load.
   [[nodiscard]] bool layoutLoadInFlight() const;
   // Whether loading a layout would discard something: a dock that holds a plot, scene or panel, a derived series,
@@ -540,6 +546,12 @@ class MainWindow : public QMainWindow {
   void onCatalogTrashRequested(QStringList keys, bool covers_all);
   // One combined confirmation, then removeDatasets().
   void onRemoveDatasetsRequested(const QList<DatasetId>& dataset_ids);
+  // "Remove all Datasets", and trash covering every curve: asks first, then removeAllDatasets().
+  void onRemoveAllDatasetsRequested();
+  // Clears accumulated samples of every active streaming dataset in place (no confirmation).
+  void onClearStreamingDataRequested();
+  // Clears accumulated samples of the targeted active streaming datasets in place (no confirmation).
+  void clearStreamingDatasets(const QList<DatasetId>& dataset_ids);
   // Confirms, merges, and marks the result on the Source Timeline.
   void onMergeDatasetsRequested(const QList<DatasetId>& dataset_ids);
 
@@ -547,6 +559,10 @@ class MainWindow : public QMainWindow {
   // storage; drops its file association. Does not confirm, re-seed playback or reset undo: the caller does
   // those once per batch.
   void removeDatasetData(DatasetId dataset_id);
+  // What "Remove all Datasets" does once the user confirms (onRemoveAllDatasetsRequested): a restart of the data.
+  // Stops every stream, erases every dataset and drops every waiting intent (pj_app/AGENTS.md lists them), or it would
+  // bind or merge when the same source returns. The derived entries a layout kept and the undo history go too.
+  void removeAllDatasets();
 
   void onShowPreferencesDialog();
   void onShowAboutDialog();
@@ -683,7 +699,8 @@ class MainWindow : public QMainWindow {
   void onRecordingProgress(quint64 messages, quint64 payload_bytes, quint64 dropped);
 
  private:
-  // So the next recording uses the Recording page's settings without a restart.
+  // So the next recording uses the Recording page's settings, and running streams the "Streaming memory" one, without a
+  // restart.
   void bindRecordingPreferences(PreferencesDialog& dialog);
 
   // Pushes the Plotting page's derived-markers mode and reload rate to the batch engine.
@@ -786,13 +803,6 @@ class MainWindow : public QMainWindow {
   // The Source Timeline's align actions, under the global toolbar; shown only while the strip is open
   // (applyBottomPanelConstraints).
   void buildTimelineAlignRail();
-  // The Curve Width and Curve Style strips above the CurveEditor.
-  void buildLocalToolbar();
-
-  // To every curve of the editor's bound plot; no-op when unbound.
-  void applyActivePlotWidth(double width);
-  void applyActivePlotStyle(int style);
-
   /// The source qualifiers only let a source-replacement snapshot map a reminted DatasetId; history replay
   /// requires the raw id to be live.
   struct TimelineTrackState {
@@ -861,7 +871,9 @@ class MainWindow : public QMainWindow {
   void loadLayoutFromPath(
       const QString& path, LayoutLoadInteractivity interactivity,
       const std::optional<QStringList>& current_data_files = std::nullopt, const QStringList& chosen_files = {});
-  // loadLayoutFromPath past reading and parsing the file. Every terminal outcome emits layoutRestoreSettled once.
+  // A new layout load with the id nextLayoutLoad() announced; its settle() emits layoutRestoreSettled.
+  [[nodiscard]] std::shared_ptr<LayoutRestoreSession> startLayoutLoad();
+  // loadLayoutFromPath past reading and parsing the file. Every terminal outcome settles its session.
   void loadLayoutDocument(
       QDomDocument doc, const LayoutOrigin& origin, LayoutLoadInteractivity interactivity,
       const std::optional<QStringList>& current_data_files = std::nullopt, const QStringList& chosen_files = {});
@@ -911,6 +923,9 @@ class MainWindow : public QMainWindow {
   void failReplayDownload(const QString& error);
   void failReplayOverCap();
   void addDownloadedReplaySource(quint64 generation, std::optional<LoadInput> input, const QString& error);
+  // Ends the browser layout replay in flight, if any, as "cancelled": at once before its imports start, else its
+  // imports are cancelled and the last terminal rolls back. A preset URL's and a picked-file replay alike.
+  void cancelBrowserReplay();
   // Cancels (discarding) every import of the replay still awaiting its terminal.
   void cancelBrowserReplayImports();
   void startBrowserReplayImports();
@@ -955,10 +970,10 @@ class MainWindow : public QMainWindow {
   // beginProgressiveLayoutRestore). `stream_tracks`, the timeline tracks of the streams this load started or
   // bound, join the files' offsets and order; a layout with some applies though their datasets are still empty.
   // `compared`: the datasets a multi-copy load duplicated the layout for; their starts are aligned before the restore
-  // builds and fits the plots. `load` is the id it settles with.
+  // builds and fits the plots. `load` is the session it settles.
   void applyRestoredLayout(
       QDomDocument doc, const LayoutOrigin& origin, MissingCurvePolicy policy, const LayoutTimelinePlan& stream_tracks,
-      quint64 load, const std::vector<DatasetId>& compared = {});
+      LayoutRestoreSession& load, const std::vector<DatasetId>& compared = {});
   // What chooseLayoutDatasets hands on.
   struct ChosenLayout {
     std::optional<QDomDocument> doc;  ///< nullopt: nothing to apply (cancelled, or every chosen dataset `removed`)
@@ -977,11 +992,13 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] QStringList startLayoutStreams(
       const QList<layout_xml::StreamingSourceRef>& streams, LayoutStreamBinding& binding);
   // `policy` comes from the load's interactivity and is captured for the drain, never inferred from whether a
-  // batch exists. `load` is the id of the load it continues, which it settles with: never the latest one, which a
+  // batch exists. `load` is the session of the load it continues, which settles it: never the latest load, which a
   // load started from a nested event loop (a question of this load's) may have taken since.
   void beginProgressiveLayoutRestore(
-      QDomDocument doc, const LayoutOrigin& origin, MissingCurvePolicy policy, quint64 load,
-      const LayoutTimelinePlan& stream_tracks = {});
+      QDomDocument doc, const LayoutOrigin& origin, MissingCurvePolicy policy,
+      const std::shared_ptr<LayoutRestoreSession>& load, const LayoutTimelinePlan& stream_tracks = {});
+  // Ends the in-flight progressive restore without settling it: the caller, holding its session, settles it after
+  // any dialog it opens, by when layoutLoadInFlight() is already false.
   void cancelProgressiveLayoutRestore();
   [[nodiscard]] bool rollbackProgressiveWorkspace();
   [[nodiscard]] bool abortProgressiveRestore();
@@ -1009,8 +1026,10 @@ class MainWindow : public QMainWindow {
   void onProgressiveLayoutDrained();
   // The end-of-drain owner of every unresolved-state decision (binder intents, blocking scene pends), on the same
   // policy applyWorkspace honours: kRetainAndDiagnose keeps the intents and diagnoses, kPrompt prompts. False
-  // when the user cancelled (the restore was aborted).
-  [[nodiscard]] bool finalizeUnresolvedRestoreState(MissingCurvePolicy policy, const QStringList& skipped_derived);
+  // when the user cancelled (the restore was aborted; the caller settles its session), and when a load begun under
+  // the question superseded `restore`: then it changes nothing, since the binder and scene pends are the new load's.
+  [[nodiscard]] bool finalizeUnresolvedRestoreState(
+      const LayoutRestoreSession& restore, MissingCurvePolicy policy, const QStringList& skipped_derived);
   // A drain-time restore failure: diagnostic under kRetainAndDiagnose, warning dialog otherwise.
   void reportLayoutRestoreIssue(MissingCurvePolicy policy, const char* id, const QString& message);
   // For a restore with materialize-bearing sources; the shell effects (workspace checkpoint, removeDatasetData,
@@ -1038,10 +1057,12 @@ class MainWindow : public QMainWindow {
   // load goes through it: a load that stays synchronous never reaches beginProgressiveLayoutRestore to clean up the
   // old one.
   void supersedeActiveRestore();
-  // Applies the timeline state a progressive restore stashed, once the reloaded datasets' paths are registered.
+  // Same, reporting `message` under `diagnostic_id` to whoever waits on the restore.
+  void supersedeActiveRestore(const char* diagnostic_id, const QString& message);
+  // Applies the timeline state `restore` stashed, once the reloaded datasets' paths are registered, and empties it.
   // Runs before the processor replay (an all_datasets marker generator must see the settled offset) and before
   // the viewport re-frame (the saved window converts with it). Returns whether any offset moved.
-  bool applyPendingTimelineState();
+  bool applyPendingTimelineState(LayoutRestoreSession& restore);
   // kExact, then the file sources' timeline state plus `stream_tracks` (the replay's streams, still without
   // data, so an empty catalog is not an error when there are some).
   [[nodiscard]] bool applyBrowserRestoredLayout(
@@ -1143,7 +1164,8 @@ class MainWindow : public QMainWindow {
       const QList<layout_xml::DataSourceRef>& sources, const LayoutTimelinePlan& streams = {}) const;
   bool applyLayoutTimelineOffsets(const LayoutTimelinePlan& plan);
   void applyLayoutTimelineOrder(const LayoutTimelinePlan& plan);
-  bool applyTimelineStateFromLayout(const QList<layout_xml::DataSourceRef>& sources);
+  bool applyTimelineStateFromLayout(
+      const QList<layout_xml::DataSourceRef>& sources, const LayoutTimelinePlan& stream_tracks = {});
 
   // <source_timeline zoom scroll_left_ns name_column_width snap/>: view chrome only; per-source offsets and order
   // ride <fileInfo>. Always emitted.
@@ -1157,8 +1179,8 @@ class MainWindow : public QMainWindow {
   // open/closed state is not saved.
   [[nodiscard]] QDomElement saveRightPanelState(QDomDocument& doc) const;
 
-  // Missing or mismatched values are ignored. Never writes QSettings: a layout must not change the user's
-  // defaults.
+  // Missing values and unknown styles are ignored; a width snaps to the nearest Curve Width step. Never writes
+  // QSettings: a layout must not change the user's defaults.
   void restoreRightPanelState(const QDomElement& element);
 
   // <chrome_state main_splitter_sizes left_panel_visible/>. Only the left panel's open/closed state is saved; the
@@ -1186,7 +1208,9 @@ class MainWindow : public QMainWindow {
   // A derived object that cannot be restored (an input the loaded data lacks, a malformed entry) fails the restore
   // only under kExact, as an unresolved curve does; under any other policy it is skipped, so the rest of the layout
   // applies and curves plotting its output go through the missing-curve handling. kPrompt appends the skip messages
-  // to `skipped` for the caller's missing-data prompt; kRetainAndDiagnose shows one toast; kSilentDrop nothing.
+  // to `skipped` for the caller's missing-data prompt, except of an entry that reads a topic a running stream has
+  // not sent yet, which it stages as kept; kRetainAndDiagnose stages every skipped entry and shows one toast;
+  // kSilentDrop nothing.
   [[nodiscard]] bool applyDataProcessors(
       DerivedSnapshot snapshot, MissingCurvePolicy policy = MissingCurvePolicy::kExact, QStringList* skipped = nullptr);
 
@@ -1236,20 +1260,31 @@ class MainWindow : public QMainWindow {
 
   // Replaces the history tip after data growth or navigation, without adding an undo step.
   void hydrateCurrentUndoState(bool refresh_data_universe = true);
+  // Appends `entries` (<data_processors> children as a SnapshotScope::kHistory capture writes them, so no exempt one)
+  // to every undo and redo state: recipes that are not an edit of any of them, as the kept entries a retry restored.
+  void addToHistoryStates(const std::vector<QDomElement>& entries);
   // The baseline of a removal the host records as one forced step. A pending debounced step is recorded first: the
   // refresh alone would fold it into the previous step, leaving it impossible to undo on its own.
   void refreshUndoBaselineForRemoval();
   void restoreHistoryState(const CapturedWorkspace& target, bool undo);
+  // The runtime audit of an undo or redo: where the workspace it restored differs from `target`, the history state it
+  // restored. Undo leaves data alone, so tracks of datasets loaded or removed since the capture are no difference,
+  // and the timeline's zoom and scroll, which clamp to the data's extent, are compared only over the same datasets.
+  [[nodiscard]] QStringList historyRestoreDifferences(
+      const CapturedWorkspace& target, const CapturedWorkspace& restored) const;
   void reconcileHistoryWithDataUniverse();
 
   // The raw storage identities that keep the history safe to replay; processor outputs are workspace state and
   // excluded.
   [[nodiscard]] QSet<QString> captureHistoryDataUniverse() const;
+  // The series topics of history-exempt transforms and on-demand nodes (an agent's series), by name as a history state
+  // names them. An undo never recreates them, so a state that plots one is restorable only while it lives.
+  [[nodiscard]] QSet<QString> historyExemptOutputs() const;
+  // Clears the history when an exempt series that a history state plots is gone, as an unloaded file does.
+  void forgetRemovedExemptOutputs();
 
   void updateUndoRedoActions();
 
-  // Also enables the width and style buttons, which need a bound plot.
-  void bindEditorToPlot(PlotWidget* plot);
   [[nodiscard]] PlotWidget* firstPlotOfActiveTab() const;
   // The active tab's focused dock, else its first: refreshes the right panel on events without ADS focus (tab
   // switch, data clear) without mirroring a dock of a hidden tab.
@@ -1380,6 +1415,17 @@ class MainWindow : public QMainWindow {
   // Appends the kept entries to `doc`'s <data_processors>, except one whose output a live transform or on-demand
   // recipe now writes.
   void appendKeptDerived(QDomDocument& doc);
+  // Restores the kept entries whose inputs have arrived since the load, with the live recipes so those stay as they
+  // are; the rest stay kept, not reported again, except an unasked one (kept_derived_unasked_) whose stream topics have
+  // all arrived: reported once and dropped. One whose stream does not run stays kept. Not mid-restore.
+  void retryKeptDerived();
+  // Whether the live <data_processors> entry `live_entry` is the recipe the kept entry `kept_entry` stands for: same
+  // kind and name and, for a filter or generator, the same dataset.
+  [[nodiscard]] bool standsForKept(const QDomElement& live_entry, const QDomElement& kept_entry) const;
+  // One retryKeptDerived on the next event-loop turn, while anything is kept.
+  void scheduleKeptDerivedRetry();
+  // Makes kept_derived_demand_ the stream topics kept_derived_ reads now. Called wherever kept_derived_ changes.
+  void syncKeptDerivedDemand();
 
   // An empty, wired object dock of `kind` ("scene3d", "scene2d", "state_transitions", "log", "CustomWidget"); null for
   // an unknown kind.
@@ -1444,9 +1490,7 @@ class MainWindow : public QMainWindow {
   // pj.plot_tabs.v1 / pj.viewport.v1 for the toolbox runtime hosts.
   std::unique_ptr<PluginPlotTabsController> plugin_plot_tabs_;
   std::unique_ptr<IngestProgressController> ingest_progress_controller_;
-  // Declared after session_ so it dies first: it holds a reference into session_.
 #ifdef PJ_WITH_SCENE3D
-  std::unique_ptr<PJ::TransformService> transform_service_;
   // The 3D docks' shared "last manual fixed frame" preference.
   std::unique_ptr<pj::scene3d::FixedFrameMemory> fixed_frame_memory_;
 #endif
@@ -1478,8 +1522,6 @@ class MainWindow : public QMainWindow {
   Timeline* source_timeline_ = nullptr;
   // The user's name-column width in px; 0 uses the playback-aligned floor.
   int timeline_name_column_width_ = 0;
-  // 0 = none. Scopes the playback range to the stream's data, so unrelated file timestamps do not stretch it.
-  DatasetId active_streaming_dataset_id_ = 0;
   // The running streams in launch order, the order live-follow is handed back in when the followed one stops. Not
   // DatasetId order: an interactive start owns its dataset from the moment its dialog opens.
   std::vector<DatasetId> streams_in_launch_order_;
@@ -1487,16 +1529,28 @@ class MainWindow : public QMainWindow {
   // session: subscribing in the source dialog does not move the slider, and a later drop cannot re-snap a
   // paused, scrubbed-back cursor. While set, live ingest follows the live edge until the user pauses.
   bool streaming_playback_seeded_ = false;
+  // Whether the resume of a streaming pause plays again: playback was following live when the pause began, or a stream
+  // started during the pause.
+  bool resume_playback_after_stream_pause_ = false;
   bool plugin_failure_toast_shown_ = false;
   // While non-null, every "Layout" diagnostic is also appended here, so a failed restore can say why.
   QStringList* layout_issue_capture_ = nullptr;
   // The <data_processors> entries the last unattended layout load (kRetainAndDiagnose) skipped, saved back by
   // layoutFileBytes so a save never loses what the load skipped (as pending curves are kept); an interactive load
-  // asked instead, and its Continue drops them. Layout files only: an undo snapshot or a kExact rollback target
-  // carrying them would fail on the same missing input. Replaced by the next layout load, emptied with the catalog.
+  // asked instead, and its Continue drops them, except the entries still waiting for a running stream's topic, which
+  // it keeps unasked. Layout files only: an undo snapshot or a kExact rollback target carrying them would fail on the
+  // same missing input. Replaced by the next layout load, emptied with the catalog.
   QDomDocument kept_derived_;
   // What applyDataProcessors skipped in the restore under way, for commitRestoredLayout; a rollback never commits it.
   QDomDocument staged_kept_derived_;
+  // Whether kept_derived_ comes from a load that prompts: it holds only entries left out of that prompt while their
+  // stream topics had not arrived, so the retry reports and drops one that still fails once they have.
+  bool kept_derived_unasked_ = false;
+  bool staged_kept_derived_unasked_ = false;
+  bool kept_derived_retry_scheduled_ = false;
+  // The stream topics the kept entries read, held as TopicDemandTracker references (sorted): a stream that
+  // subscribes per topic sends only what something demands, and a kept entry is restored by its input arriving.
+  std::vector<std::pair<DatasetId, QString>> kept_derived_demand_;
   std::unique_ptr<Theme> theme_;
   TitleBar* title_bar_ = nullptr;
   // Fixed for the window's lifetime: the native window is created frameless or not.
@@ -1539,12 +1593,6 @@ class MainWindow : public QMainWindow {
   std::vector<QMetaObject::Connection> layout_batch_ingest_conns_;
   DatasetId layout_batch_strip_dataset_ = 0;
   QMenu* installed_extensions_menu_ = nullptr;
-  // The parents findChild queries for the exclusive width and style buttons.
-  QWidget* curve_width_header_ = nullptr;
-  QWidget* curve_style_header_ = nullptr;
-  // Exclusivity only; the groups own no widgets.
-  QButtonGroup* style_button_group_ = nullptr;
-  QButtonGroup* width_button_group_ = nullptr;
 
   // Re-tinted by applyIcons().
   QAction* action_load_layout_ = nullptr;
@@ -1564,37 +1612,24 @@ class MainWindow : public QMainWindow {
   // Empty on the desktop, where a configuration naming a deployment variable fails with "missing deployment
   // context".
   QUrl deployment_page_url_;
+  static constexpr std::size_t kMaxUndoStates = 100;
   std::deque<CapturedWorkspace> undo_states_;
   std::deque<CapturedWorkspace> redo_states_;
   QSet<QString> history_data_universe_;
+  // Every historyExemptOutputs() entry seen since the last removal check (forgetRemovedExemptOutputs).
+  QSet<QString> history_exempt_outputs_;
   QElapsedTimer undo_timer_;
   bool applying_state_ = false;
-  bool progressive_layout_in_flight_ = false;
-  // Layout loads started (the last one's id), and the id of the load the progressive restore in flight belongs to.
+  // Layout loads started: the last one's id.
   quint64 layout_loads_ = 0;
-  quint64 progressive_load_ = 0;
+  // The session of the progressive restore in flight, null otherwise: what "a progressive restore is in flight"
+  // means everywhere (undo, history, catalog reconciliation). Reset before its session settles, so a
+  // layoutRestoreSettled handler sees no restore in flight.
+  std::shared_ptr<LayoutRestoreSession> progressive_restore_;
   // The binder's itemsAdded retry channel. Torn down with the restore, except after a kRetainAndDiagnose drain,
   // which leaves it up so retained intents bind when their data arrives, until the next restore or
   // resetLayoutImportBatch.
   QMetaObject::Connection pending_items_added_conn_;
-  // One reason the progressive drain must wait, with the connection that re-runs the gate when it may have
-  // cleared: FileLoader::isBusy() on queueDrained, and the batch's !isFinished() on finished.
-  struct RestoreWaiter {
-    std::function<bool()> pending;
-    QMetaObject::Connection conn;
-  };
-  std::vector<RestoreWaiter> restore_waiters_;
-  template <typename Sender, typename Signal>
-  void addRestoreWaiter(std::function<bool()> pending, Sender* sender, Signal signal) {
-    restore_waiters_.push_back(
-        RestoreWaiter{
-            .pending = std::move(pending),
-            .conn = connect(sender, signal, this, &MainWindow::maybeSettleProgressiveRestore),
-        });
-  }
-  void clearRestoreWaiters();
-  // Captured at beginProgressiveLayoutRestore from the restore's interactivity, never read late from the batch.
-  MissingCurvePolicy progressive_missing_curve_policy_ = MissingCurvePolicy::kPrompt;
   bool pending_binding_rebuild_scheduled_ = false;
   // Trailing edge for scene docks' workspaceChanged: scrubbers emit per drag tick, and each undo push serializes
   // the whole workspace.
@@ -1604,32 +1639,20 @@ class MainWindow : public QMainWindow {
   // Trailing edge, from the event loop, for a plugin's change to a history-owned derived node: one undo step per
   // burst, so an Apply that creates several nodes is undone at once.
   QTimer plugin_history_step_;
-  // A progressive restore's timeline state, applied at the drain once the reloaded datasets' paths are
-  // registered. Empty outside a progressive restore.
-  QList<layout_xml::DataSourceRef> pending_timeline_sources_;
-  // Resolved with the files' tracks at begin and at the drain; cleared when the restore is cancelled or
-  // superseded.
-  LayoutTimelinePlan progressive_stream_tracks_;
-  // Kept from begin to the drain, where the processors replay.
-  QDomDocument progressive_layout_doc_;
-  std::optional<CapturedWorkspace> progressive_previous_workspace_;
   std::optional<PendingSourceReplacement> pending_source_replacement_;
   // Non-null from a restore with materialize-bearing sources until its drain settles. Declared after session_
   // and file_loader_: its destructor reaches both.
   std::unique_ptr<LayoutImportBatch> layout_import_batch_;
-  // Set by the batch's begin_workspace_checkpoint hook and consumed at beginProgressiveLayoutRestore, so both
-  // use one capture.
-  std::shared_ptr<const CapturedWorkspace> batch_workspace_checkpoint_;
   // From enableAutoplay() to the first range-driven playback start.
   bool autoplay_pending_ = false;
   // Later shows must not clobber a user or layout adjustment.
   bool left_splitter_restored_ = false;
   bool bottom_panel_sized_ = false;
-  CurveEditor* curve_editor_ = nullptr;
 
   // onDockFocused() picks the page.
   QStackedWidget* right_panel_stack_ = nullptr;
-  QWidget* plot_config_page_ = nullptr;
+  PlotConfigPanel* plot_config_panel_ = nullptr;
+  StateTransitionsConfigPanel* state_transitions_config_panel_ = nullptr;
 #ifdef PJ_WITH_SCENE2D
   QWidget* scene2d_config_page_ = nullptr;
 #endif

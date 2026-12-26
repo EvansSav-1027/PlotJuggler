@@ -751,9 +751,11 @@ ToolResult finishReadEnvelope(
 }  // namespace
 
 JoinForecast forecastJoin(
-    const ToolContext& ctx, const PJ::sdk::CatalogSnapshot& catalog, const std::vector<std::string>& inputs) {
+    const ToolContext& ctx, const PJ::sdk::CatalogSnapshot& catalog, const std::vector<std::string>& inputs,
+    bool hold) {
   JoinForecast out;
   std::vector<std::int64_t> common;
+  std::int64_t latest_first = std::numeric_limits<std::int64_t>::min();  // hold: when the last other input starts
   for (std::size_t i = 0; i < inputs.size(); ++i) {
     auto lookup = resolveSeriesPath(catalog, inputs[i]);
     if (!lookup.resolved) {
@@ -775,10 +777,11 @@ JoinForecast forecastJoin(
     rate << inputs[i] << " (" << std::fixed << std::setprecision(1) << rate_hz << " Hz, " << ts.size() << " samples)";
     out.rates.push_back(rate.str());
     out.smallest = (i == 0) ? ts.size() : std::min(out.smallest, ts.size());
-
     std::sort(ts.begin(), ts.end());
     ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
-    if (i == 0) {
+    if (hold && i > 0) {
+      latest_first = std::max(latest_first, ts.front());
+    } else if (i == 0) {
       common = std::move(ts);
     } else {
       std::vector<std::int64_t> next;
@@ -787,6 +790,11 @@ JoinForecast forecastJoin(
     }
   }
   out.checked = true;
+  if (hold) {
+    out.smallest = common.size();
+    out.shared = static_cast<std::size_t>(common.end() - std::lower_bound(common.begin(), common.end(), latest_first));
+    return out;
+  }
   out.shared = common.size();
   return out;
 }
@@ -1256,7 +1264,43 @@ struct SeriesWatch : std::enable_shared_from_this<SeriesWatch> {
 
 }  // namespace
 
+namespace {
+
+ToolResult waitUntilSettled(ToolContext& ctx, std::chrono::steady_clock::time_point started, double timeout_s) {
+  if (!ctx.derived_settled) {
+    return ToolResult::failure("the host does not report whether the derived series settled");
+  }
+  const double waited_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  if (ctx.derived_settled()) {
+    return ToolResult::success(
+        json{{"derived_settled", true}, {"waited_s", std::round(waited_s * 10.0) / 10.0}}.dump());
+  }
+  if (waited_s >= timeout_s) {
+    std::ostringstream why;
+    why << "filters and transforms were still catching up after " << timeout_s << " s";
+    return ToolResult::failure(why.str());
+  }
+  return ToolResult::deferred(
+      [started, timeout_s](ToolContext& current) { return waitUntilSettled(current, started, timeout_s); });
+}
+
+}  // namespace
+
 ToolResult waitForTool(const json& args, ToolContext& ctx) {
+  const auto timeout_arg = args.find("timeout_s");
+  const double asked_timeout =
+      timeout_arg != args.end() && timeout_arg->is_number() ? timeout_arg->get<double>() : kDefaultWaitForTimeoutS;
+  if (const auto until = args.find("until"); until != args.end()) {
+    if (!until->is_string() || until->get<std::string>() != "derived_settled") {
+      return ToolResult::failure("'until' must be \"derived_settled\"");
+    }
+    if (args.contains("series")) {
+      return ToolResult::failure("give either 'until' or 'series', not both");
+    }
+    const double timeout_s =
+        std::isfinite(asked_timeout) ? std::clamp(asked_timeout, 0.0, kMaxWaitForTimeoutS) : kDefaultWaitForTimeoutS;
+    return waitUntilSettled(ctx, std::chrono::steady_clock::now(), timeout_s);
+  }
   const std::vector<std::string> paths = requestedPaths(args, "series");
   if (paths.size() != 1) {
     return ToolResult::failure("'series' must be one topic/field path");

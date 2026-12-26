@@ -6,7 +6,9 @@
 #include <QFile>
 #include <QTemporaryDir>
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,6 +17,8 @@
 
 #include "event_pump_test_utils.h"
 #include "marker_test_utils.h"
+#include "pj_base/builtin/frame_transforms.hpp"
+#include "pj_base/builtin/frame_transforms_codec.hpp"
 #include "pj_base/builtin/plot_markers.hpp"
 #include "pj_base/sdk/dataset_qualified_name.hpp"
 #include "pj_base/sdk/plugin_data_api.hpp"
@@ -30,6 +34,7 @@
 #include "pj_runtime/BatchEngine.h"
 #include "pj_runtime/CatalogModel.h"
 #include "pj_runtime/CurveColorRegistry.h"
+#include "pj_runtime/DataProcessorService.h"
 #include "pj_runtime/DatasetQualifiedName.h"
 #include "pj_runtime/DerivedTopics.h"
 #include "pj_runtime/ExtensionCatalogService.h"
@@ -37,6 +42,10 @@
 #include "pj_runtime/ResultHistory.h"
 #include "pj_runtime/SessionManager.h"
 #include "pj_runtime/TopicDemandTracker.h"
+#include "pj_runtime/TransformService.h"
+#include "pj_scripting/filter_catalogue.h"
+#include "pj_scripting/script_engine.h"
+#include "pj_tf/tf_buffer.h"
 using namespace Qt::StringLiterals;
 
 namespace {
@@ -561,10 +570,9 @@ std::size_t mergedSampleCount(PJ::AppSession& session, PJ::DatasetId dataset, co
 
 }  // namespace
 
-// A bulk import (cloud fetch) FOCUSES playback: the range snaps to the new
-// dataset's bounds even when an older dataset spans a much wider window — a
-// 10s snippet must present a 10s timeline, not drown in the union.
-TEST(AppSessionTest, FocusPlaybackSnapsRangeToTheGivenDatasets) {
+// A bulk import (cloud fetch) FOCUSES the playhead: it goes to the import's start, and the range stays the union of
+// all data.
+TEST(AppSessionTest, FocusPlaybackKeepsTheUnionAndStartsTheImport) {
   QTemporaryDir dir;
   ASSERT_TRUE(dir.isValid());
   PJ::AppSession session(dir.path());
@@ -581,12 +589,12 @@ TEST(AppSessionTest, FocusPlaybackSnapsRangeToTheGivenDatasets) {
   addScalarSamples(session, *snippet, "/odom/x", {500'000, 600'000});
 
   EXPECT_TRUE(session.focusPlaybackOnDatasets({*snippet}));
-  EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMin().value, 500'000.0e-9);
-  EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMax().value, 600'000.0e-9);
+  EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMin().value, 1'000.0e-9);
+  EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMax().value, 1.0);
   EXPECT_DOUBLE_EQ(session.playbackEngine().currentTime().value, 500'000.0e-9);
 }
 
-// A playhead past the import's end is outside the new range: it goes to the import's start, not to its end.
+// A playhead past the import's end is outside its span: it goes to the import's start, not to its end.
 TEST(AppSessionTest, FocusPlaybackStartsAnImportThatEndsBeforeThePlayhead) {
   QTemporaryDir dir;
   ASSERT_TRUE(dir.isValid());
@@ -603,11 +611,11 @@ TEST(AppSessionTest, FocusPlaybackStartsAnImportThatEndsBeforeThePlayhead) {
   addScalarSamples(session, *early, "/odom/x", {500'000'000, 600'000'000});
 
   EXPECT_TRUE(session.focusPlaybackOnDatasets({*early}));
-  EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMax().value, 0.6);
+  EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMax().value, 3.0);
   EXPECT_DOUBLE_EQ(session.playbackEngine().currentTime().value, 0.5);
 }
 
-// A playhead inside the range a growing import re-focuses on stays where the user put it.
+// A playhead inside a growing import stays where the user put it when the import re-focuses.
 TEST(AppSessionTest, FocusPlaybackKeepsAPlayheadInsideTheGrowingRange) {
   QTemporaryDir dir;
   ASSERT_TRUE(dir.isValid());
@@ -625,9 +633,9 @@ TEST(AppSessionTest, FocusPlaybackKeepsAPlayheadInsideTheGrowingRange) {
   EXPECT_DOUBLE_EQ(session.playbackEngine().currentTime().value, 1.5);
 }
 
-// Between two notifies of a growing import the range is the union of all data (recomputeRange), so the user can scrub
-// past the import's tip. The next focus clamps the playhead to the tip instead of yanking it back to the start.
-TEST(AppSessionTest, FocusPlaybackClampsAPlayheadScrubbedPastAGrowingImport) {
+// The range is the union of all data, so the user can scrub past a growing import's tip. The next focus leaves the
+// playhead there instead of yanking it back to the import's start.
+TEST(AppSessionTest, FocusPlaybackKeepsAPlayheadScrubbedPastAGrowingImport) {
   QTemporaryDir dir;
   ASSERT_TRUE(dir.isValid());
   PJ::AppSession session(dir.path());
@@ -650,13 +658,12 @@ TEST(AppSessionTest, FocusPlaybackClampsAPlayheadScrubbedPastAGrowingImport) {
 
   addScalarSamples(session, *growing, "/odom/y", {1'000'000'000, 2'200'000'000});
   EXPECT_TRUE(session.focusPlaybackOnDatasets({*growing}));
-  EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMax().value, 2.2);
-  EXPECT_DOUBLE_EQ(session.playbackEngine().currentTime().value, 2.2);
+  EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMax().value, 9.0);
+  EXPECT_DOUBLE_EQ(session.playbackEngine().currentTime().value, 2.5);
 }
 
-// Latched/static objects (tf_static, stale markers) carry payload-embedded
-// stamps far OUTSIDE an import's window: scalar series alone bound the focused
-// range; objects define it only when the import has no scalar data at all.
+// Latched/static objects (tf_static, stale markers) carry payload-embedded stamps far OUTSIDE an import's window: the
+// playhead goes to the scalar series' start; objects place it only when the import has no scalar data at all.
 TEST(AppSessionTest, FocusPlaybackPrefersScalarBoundsOverObjectStamps) {
   QTemporaryDir dir;
   ASSERT_TRUE(dir.isValid());
@@ -676,10 +683,10 @@ TEST(AppSessionTest, FocusPlaybackPrefersScalarBoundsOverObjectStamps) {
       });
   ASSERT_TRUE(object_topic.has_value()) << object_topic.error();
   ASSERT_TRUE(session.sessionManager().objectStore().pushOwned(*object_topic, 7, std::vector<uint8_t>{1}).has_value());
+  session.catalogModel().rebuildFromDatastore();
 
   EXPECT_TRUE(session.focusPlaybackOnDatasets({*dataset}));
-  EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMin().value, 500'000.0e-9);
-  EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMax().value, 600'000.0e-9);
+  EXPECT_DOUBLE_EQ(session.playbackEngine().currentTime().value, 500'000.0e-9);
 
   // Objects still seed when the import carries ONLY objects (a 3D-only fetch).
   auto objects_only =
@@ -694,13 +701,13 @@ TEST(AppSessionTest, FocusPlaybackPrefersScalarBoundsOverObjectStamps) {
   ASSERT_TRUE(cloud_topic.has_value()) << cloud_topic.error();
   ASSERT_TRUE(
       session.sessionManager().objectStore().pushOwned(*cloud_topic, 42'000, std::vector<uint8_t>{1}).has_value());
+  session.catalogModel().rebuildFromDatastore();
 
   EXPECT_TRUE(session.focusPlaybackOnDatasets({*objects_only}));
-  EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMin().value, 42'000.0e-9);
-  EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMax().value, 42'000.0e-9);
+  EXPECT_DOUBLE_EQ(session.playbackEngine().currentTime().value, 42'000.0e-9);
 }
 
-// A finding's entry sits at kFindingTimestamp, off the data clock: it never stretches the focused range.
+// A finding's entry sits at kFindingTimestamp, off the data clock: it never stretches the range.
 TEST(AppSessionTest, FocusPlaybackSkipsDerivedFindings) {
   QTemporaryDir dir;
   ASSERT_TRUE(dir.isValid());
@@ -725,6 +732,7 @@ TEST(AppSessionTest, FocusPlaybackSkipsDerivedFindings) {
   ASSERT_TRUE(cloud.has_value() && finding.has_value());
   ASSERT_TRUE(store.pushOwned(*cloud, 42'000, std::vector<uint8_t>{1}).has_value());
   ASSERT_TRUE(store.pushOwned(*finding, PJ::kFindingTimestamp, std::vector<uint8_t>{2}).has_value());
+  session.catalogModel().rebuildFromDatastore();
 
   EXPECT_TRUE(session.focusPlaybackOnDatasets({*dataset}));
   EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMin().value, 42'000.0e-9);
@@ -761,6 +769,74 @@ TEST(AppSessionMergeTest, CollapsesSelectionIntoMergedAnchor) {
   EXPECT_EQ(range->min, 0);                // anchor's absolute start
   EXPECT_EQ(range->max, 3'000'000'000LL);  // B folded in at display [2e9,3e9] -> raw 2e9..3e9
   EXPECT_EQ(mergedSampleCount(session, a, "/s"), 4U);
+}
+
+// One canonical FrameTransforms topic in `dataset` holding the edge parent->child, stamped `stamp_ns` in both the
+// store and the payload.
+void addTransformEdge(
+    PJ::AppSession& session, PJ::DatasetId dataset, const std::string& parent, const std::string& child,
+    PJ::Timestamp stamp_ns) {
+  PJ::ObjectStore& store = session.sessionManager().objectStore();
+  const auto topic = store.registerTopic(
+      PJ::ObjectTopicDescriptor{
+          .dataset_id = dataset,
+          .topic_name = "/tf",
+          .metadata_json = R"({"builtin_object_type":"kFrameTransforms"})",
+      });
+  ASSERT_TRUE(topic.has_value());
+  PJ::sdk::FrameTransforms transforms;
+  PJ::sdk::FrameTransform edge;
+  edge.timestamp_ns = stamp_ns;
+  edge.parent_frame_id = parent;
+  edge.child_frame_id = child;
+  edge.rotation = {0.0, 0.0, 0.0, 1.0};
+  transforms.transforms.push_back(std::move(edge));
+  ASSERT_TRUE(store.pushOwned(*topic, stamp_ns, PJ::serializeFrameTransforms(transforms)).has_value());
+}
+
+bool resolvesAt(PJ::AppSession& session, PJ::DatasetId dataset, const std::string& child, PJ::Timestamp stamp_ns) {
+  return session.transformService()
+      ->transformBuffer(dataset)
+      ->tryLookupTransform("f0", child, pj::tf::TimePoint{std::chrono::nanoseconds(stamp_ns)}, pj::tf::Clock::kHeader)
+      .has_value();
+}
+
+TEST(AppSessionTransformsTest, OffUntilEnabledThenSharedWithTheSessionManager) {
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  PJ::AppSession session(dir.path());
+  EXPECT_EQ(session.transformService(), nullptr);
+  EXPECT_EQ(session.sessionManager().transformService(), nullptr);
+
+  session.enableTransforms();
+  PJ::TransformService* const transforms = session.transformService();
+  ASSERT_NE(transforms, nullptr);
+  EXPECT_EQ(session.sessionManager().transformService(), transforms);
+  session.enableTransforms();
+  EXPECT_EQ(session.transformService(), transforms);
+}
+
+// The merge rebuilds the anchor's TF tree from the merged objects: a consumed dataset's edge resolves at its shifted
+// time in the anchor, not at its old one.
+TEST(AppSessionMergeTest, MergeRebuildsTheAnchorsTransformsWithTheShift) {
+  QTemporaryDir dir;
+  ASSERT_TRUE(dir.isValid());
+  PJ::AppSession session(dir.path());
+  session.enableTransforms();
+
+  // A at display [0, 1e9]; B at raw [5e9, 6e9] shown at display [2e9, 3e9]: B folds in 3 s earlier.
+  const PJ::DatasetId a = makeShiftedDataset(session, "A", 0, "/s", {0, 1'000'000'000LL});
+  const PJ::DatasetId b = makeShiftedDataset(session, "B", 3'000'000'000LL, "/s", {5'000'000'000LL, 6'000'000'000LL});
+  addTransformEdge(session, a, "f0", "f1", 500'000'000LL);
+  addTransformEdge(session, b, "f0", "f2", 5'500'000'000LL);
+  session.catalogModel().rebuildFromDatastore();
+  ASSERT_FALSE(resolvesAt(session, a, "f2", 2'500'000'000LL));
+
+  ASSERT_EQ(session.mergeDatasets({a, b}), a);
+
+  EXPECT_TRUE(resolvesAt(session, a, "f1", 500'000'000LL));
+  EXPECT_TRUE(resolvesAt(session, a, "f2", 2'500'000'000LL));
+  EXPECT_FALSE(resolvesAt(session, a, "f2", 2'400'000'000LL)) << "the edge moved to its shifted time";
 }
 
 TEST(AppSessionMergeTest, AnchorIsLeftmostInDisplayNotRaw) {
@@ -1196,22 +1272,11 @@ void removeDatasetEverywhere(PJ::AppSession& session, PJ::DatasetId dataset_id) 
   session.catalogModel().rebuildFromDatastore();
 }
 
-// MainWindow's displayOffsetChanged handler: on every origin move, recompute the range and shift the playhead so it
-// stays on the same absolute instant. Counts the moves.
-void followOriginLikeTheShell(PJ::AppSession& session, int* reframes) {
-  PJ::SessionManager& manager = session.sessionManager();
+// Counts the origin moves; AppSession shifts the playhead on each.
+void countOriginMoves(PJ::AppSession& session, int* reframes) {
   QObject::connect(
-      &manager, qOverload<>(&PJ::SessionManager::displayOffsetChanged), &session,
-      [&session, &manager, reframes, last_reference = manager.globalTimeReference()]() mutable {
-        PJ::PlaybackEngine& engine = session.playbackEngine();
-        const PJ::Timestamp reference = manager.globalTimeReference();
-        const PJ::DisplaySeconds old_time = engine.currentTime();
-        const double frame_delta = PJ::timestampDifferenceSeconds(last_reference, reference);
-        last_reference = reference;
-        session.recomputeRange();
-        engine.setCurrentTime(PJ::DisplaySeconds{old_time.value + frame_delta});
-        ++*reframes;
-      });
+      &session.sessionManager(), qOverload<>(&PJ::SessionManager::displayOffsetChanged), &session,
+      [reframes]() { ++*reframes; });
 }
 
 constexpr PJ::Timestamp kEpoch = 1'700'000'000LL * kSecond;
@@ -1358,7 +1423,7 @@ TEST(AppSessionTest, RefillDoesNotHoldARemovedDatasetsExtent) {
 }
 
 // With "Use time offset" on, emptying the earliest dataset must not move the time origin to another dataset's start:
-// the shell shifts the playhead by every origin move (MainWindow's displayOffsetChanged handler, mirrored here).
+// AppSession shifts the playhead by every origin move.
 TEST(AppSessionTest, RefillKeepsTheTimeOriginAndThePlayhead) {
   QTemporaryDir dir;
   ASSERT_TRUE(dir.isValid());
@@ -1375,7 +1440,7 @@ TEST(AppSessionTest, RefillKeepsTheTimeOriginAndThePlayhead) {
   engine.setCurrentTime(PJ::DisplaySeconds{500.0});
 
   int reframes = 0;
-  followOriginLikeTheShell(session, &reframes);
+  countOriginMoves(session, &reframes);
 
   {
     PJ::RefillGuard refill = manager.beginRefill(reloaded);
@@ -1407,7 +1472,7 @@ TEST(AppSessionTest, RefillCommitThatMovesTheOriginReframesOnce) {
   ASSERT_TRUE(session.seedPlaybackFromSession());
   engine.setCurrentTime(PJ::DisplaySeconds{500.0});
   int reframes = 0;
-  followOriginLikeTheShell(session, &reframes);
+  countOriginMoves(session, &reframes);
 
   {
     PJ::RefillGuard refill = manager.beginRefill(reloaded);
@@ -1447,7 +1512,7 @@ TEST(AppSessionTest, RefillRollbackDoesNotReframe) {
   ASSERT_EQ(manager.globalTimeReference(), kEpoch);
   engine.setCurrentTime(PJ::DisplaySeconds{500.0});
   int reframes = 0;
-  followOriginLikeTheShell(session, &reframes);
+  countOriginMoves(session, &reframes);
 
   {
     PJ::RefillGuard refill = manager.beginRefill(reloaded);
@@ -1539,8 +1604,9 @@ TEST(AppSessionTest, RefillDoesNotHoldTheExtentOfTheReloadingDatasetOnceRemoved)
   refill.commit();
 }
 
-// Merged away mid-refill, the reloading dataset leaves the catalog and stops counting.
-TEST(AppSessionTest, RefillDoesNotHoldTheExtentOfADatasetMergedAway) {
+// A merge waits for a refill: it would consume or re-anchor the dataset the refill writes into. Refused, the reloading
+// dataset keeps counting with its held extent.
+TEST(AppSessionTest, AMergeOfADatasetUnderRefillIsRefused) {
   QTemporaryDir dir;
   ASSERT_TRUE(dir.isValid());
   PJ::AppSession session(dir.path());
@@ -1551,9 +1617,9 @@ TEST(AppSessionTest, RefillDoesNotHoldTheExtentOfADatasetMergedAway) {
   ASSERT_TRUE(session.seedPlaybackFromSession());
 
   PJ::RefillGuard refill = session.sessionManager().beginRefill(reloaded);
-  ASSERT_EQ(session.mergeDatasets({anchor, reloaded}), anchor);
+  EXPECT_EQ(session.mergeDatasets({anchor, reloaded}), 0U);
   ASSERT_TRUE(session.seedPlaybackFromSession());
-  EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMax().value, 2.0);
+  EXPECT_DOUBLE_EQ(session.playbackEngine().rangeMax().value, 1000.0);
   refill.commit();
 }
 
@@ -1818,6 +1884,212 @@ TEST(AppSessionTest, MarkerResolverReadsAMultiChunkSeriesAndItsWindow) {
   const auto windowed = manager.batchEngine().upsertGenerator(recipe);
   ASSERT_TRUE(windowed.has_value()) << windowed.error();
   expect_samples(5, 24);
+}
+
+// --- Rows a load publishes as it goes ---
+
+// A file load or a toolbox import writes its rows straight into the engine (the write host's flush), then reports
+// progress through updateIngest, which publishes them. The rows reach the eager filters and the marker rules as a
+// commitChunks would hand them, or a filter applied mid-load stops at the rows present when it was applied. The
+// filters advance in time slices, so the checks read their outputs once the derived series settled.
+class ProgressivePublishTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_TRUE(dir_.isValid());
+    session_ = std::make_unique<PJ::AppSession>(dir_.path());
+    const auto dataset = manager().dataEngine().createDataset(PJ::DatasetDescriptor{.source_name = "big.mcap"});
+    ASSERT_TRUE(dataset.has_value());
+    dataset_ = *dataset;
+    writer_.emplace(manager().dataEngine());
+    auto handle = writer_->registerScalarSeries(dataset_, "/sig", PJ::NumericType::kFloat64);
+    ASSERT_TRUE(handle.has_value()) << handle.error();
+    handle_ = *handle;
+    token_ = manager().beginIngest(dataset_, u"big.mcap"_s, kRows, /*cancellable=*/false, {});
+  }
+
+  [[nodiscard]] PJ::SessionManager& manager() const {
+    return session_->sessionManager();
+  }
+
+  // Rows [first, last) land as a write host's flush lands them, then the load reports its progress.
+  void loadRows(int first, int last) {
+    for (int row = first; row < last; ++row) {
+      writer_->appendScalar(handle_, row, -static_cast<double>(row));
+    }
+    (void)manager().dataEngine().commitChunks(writer_->flushAll());
+    manager().updateIngest(token_, static_cast<quint64>(last), kRows);
+    PJ::test::pumpUntil([this] { return manager().derivedSettled(); });
+    ASSERT_TRUE(manager().derivedSettled());
+  }
+
+  // A marker on every sample of /sig.
+  [[nodiscard]] PJ::BatchEngine::GeneratorRecipe markerOnEverySample() const {
+    PJ::BatchEngine::GeneratorRecipe recipe;
+    recipe.id = "plug/every";
+    recipe.dataset_id = dataset_;
+    recipe.inputs = {PJ::sdk::markerSeriesKey("/sig", "value")};
+    recipe.outputs = {"marks"};
+    recipe.script = R"(
+    local s = series("/sig/value")
+    for i = 0, s:size() - 1 do
+      createMarker(s:at(i).t)
+    end
+    )";
+    return recipe;
+  }
+
+  [[nodiscard]] uint64_t rows(PJ::TopicId topic) const {
+    PJ::DataReader reader(manager().dataEngine());
+    const auto meta = reader.getMetadata(topic);
+    return meta.has_value() ? meta->total_row_count : 0;
+  }
+
+  static constexpr quint64 kRows = 20;
+  QTemporaryDir dir_;
+  std::unique_ptr<PJ::AppSession> session_;
+  PJ::DatasetId dataset_ = 0;
+  std::optional<PJ::DataWriter> writer_;
+  PJ::ScalarSeriesHandle handle_{};
+  PJ::IngestToken token_{};
+};
+
+TEST_F(ProgressivePublishTest, AFilterAppliedMidLoadTakesTheRowsTheLoadPublishesAfterIt) {
+  // The bundled catalogue is a resource this headless binary does not link; an inline twin is enough.
+  auto catalogue = std::make_shared<PJ::scripting::FilterCatalogue>(PJ::scripting::makeLuauEngine());
+  ASSERT_TRUE(catalogue
+                  ->addBundledSource(
+                      R"LUAU(return { { id="absolute", name="Absolute", output="same",
+                        create = function(p) return { calculate = function(t, v) return math.abs(v) end } end } })LUAU",
+                      "bundled")
+                  .has_value());
+  manager().dataProcessorService().setFilterCatalogue(std::move(catalogue));
+
+  loadRows(0, 10);
+  const auto filter = manager().dataProcessorService().applyFilter(handle_.topic_id, dataset_, "absolute", "/sig[Abs]");
+  ASSERT_TRUE(filter.has_value()) << filter.error();
+  ASSERT_EQ(rows(filter->output_topic_id), 10U);
+
+  loadRows(10, 20);
+  EXPECT_EQ(rows(filter->output_topic_id), 20U) << "the filtered curve stops where the filter was applied";
+}
+
+TEST_F(ProgressivePublishTest, AMarkerRuleTakesTheRowsTheLoadPublishesAfterIt) {
+  loadRows(0, 10);
+  session_->catalogModel().rebuildFromDatastore();
+  const PJ::BatchEngine::GeneratorRecipe recipe = markerOnEverySample();
+  manager().batchEngine().setReloadHz(20.0);  // 50 ms brake
+  ASSERT_TRUE(manager().batchEngine().upsertGenerator(recipe).has_value());
+  const auto markers = [&] {
+    return PJ::test::readMarkerUnion(manager().objectStore(), dataset_, "marks").markers.size();
+  };
+  ASSERT_EQ(markers(), 10U);
+
+  loadRows(10, 20);
+  PJ::test::pumpUntil([&] { return markers() == 20U; });
+  EXPECT_EQ(markers(), 20U) << "the rule's markers stop where the load stood when it last ran";
+}
+
+// A producer's final flush lands after its last progress tick (a fan-out entry, a toolbox import, a headless
+// provider); the ingest's end publishes it.
+TEST_F(ProgressivePublishTest, TheIngestsEndPublishesTheRowsOfItsFinalFlush) {
+  auto catalogue = std::make_shared<PJ::scripting::FilterCatalogue>(PJ::scripting::makeLuauEngine());
+  ASSERT_TRUE(catalogue
+                  ->addBundledSource(
+                      R"LUAU(return { { id="absolute", name="Absolute", output="same",
+                        create = function(p) return { calculate = function(t, v) return math.abs(v) end } end } })LUAU",
+                      "bundled")
+                  .has_value());
+  manager().dataProcessorService().setFilterCatalogue(std::move(catalogue));
+  loadRows(0, 10);
+  session_->catalogModel().rebuildFromDatastore();
+  const auto filter = manager().dataProcessorService().applyFilter(handle_.topic_id, dataset_, "absolute", "/sig[Abs]");
+  ASSERT_TRUE(filter.has_value()) << filter.error();
+  const PJ::BatchEngine::GeneratorRecipe recipe = markerOnEverySample();
+  manager().batchEngine().setReloadHz(20.0);  // 50 ms brake
+  ASSERT_TRUE(manager().batchEngine().upsertGenerator(recipe).has_value());
+  const auto markers = [&] {
+    return PJ::test::readMarkerUnion(manager().objectStore(), dataset_, "marks").markers.size();
+  };
+
+  for (int row = 10; row < 20; ++row) {
+    writer_->appendScalar(handle_, row, -static_cast<double>(row));
+  }
+  (void)manager().dataEngine().commitChunks(writer_->flushAll());
+  manager().endIngest(token_, PJ::IngestOutcome::kCompleted);
+  PJ::test::pumpUntil([this] { return manager().derivedSettled(); });
+  ASSERT_TRUE(manager().derivedSettled());
+
+  EXPECT_EQ(rows(filter->output_topic_id), 20U) << "the filtered curve misses the final flush";
+  PJ::test::pumpUntil([&] { return markers() == 20U; });
+  EXPECT_EQ(markers(), 20U) << "the rule's markers miss the final flush";
+}
+
+// A stale end (a newer ingest superseded it) publishes nothing.
+TEST_F(ProgressivePublishTest, AStaleEndPublishesNothing) {
+  loadRows(0, 10);
+  const PJ::IngestToken successor = manager().beginIngest(dataset_, u"big.mcap"_s, kRows, false, {});
+  int announcements = 0;
+  QObject context;
+  QObject::connect(&manager(), &PJ::SessionManager::samplesIngested, &context, [&] { ++announcements; });
+  manager().endIngest(token_, PJ::IngestOutcome::kCompleted);
+  EXPECT_EQ(announcements, 0);
+  manager().endIngest(successor, PJ::IngestOutcome::kCompleted);
+}
+
+// A failed reload rolls back and re-runs its rules over the restored rows; the load's end then finds the rules' inputs
+// where that replay left them, so no rule runs a second time.
+TEST_F(ProgressivePublishTest, AFailedReloadsEndDoesNotRunItsReplayedRulesAgain) {
+  loadRows(0, 10);
+  session_->catalogModel().rebuildFromDatastore();
+  const PJ::BatchEngine::GeneratorRecipe recipe = markerOnEverySample();
+  ASSERT_TRUE(manager().batchEngine().upsertGenerator(recipe).has_value());
+  {
+    PJ::RefillGuard refill = manager().beginRefill(dataset_);
+    for (int row = 0; row < 5; ++row) {
+      writer_->appendScalar(handle_, row, static_cast<double>(row));
+    }
+    (void)manager().dataEngine().commitChunks(writer_->flushAll());
+  }  // never committed: rolls back
+  ASSERT_FALSE(manager().batchEngine().isStale(recipe.id));
+
+  manager().endIngest(token_, PJ::IngestOutcome::kFailed);
+  EXPECT_FALSE(manager().batchEngine().isStale(recipe.id)) << "the rule runs again over the rows its replay covered";
+}
+
+// A reload replays its rules over the new data when its refill commits; the load's final publication then finds the
+// rules' inputs where that replay left them, so no rule runs a second time over the same rows.
+TEST_F(ProgressivePublishTest, AReloadsFinalPublicationDoesNotRunItsReplayedRulesAgain) {
+  loadRows(0, 10);
+  session_->catalogModel().rebuildFromDatastore();
+  const PJ::BatchEngine::GeneratorRecipe recipe = markerOnEverySample();
+  ASSERT_TRUE(manager().batchEngine().upsertGenerator(recipe).has_value());
+
+  PJ::RefillGuard refill = manager().beginRefill(dataset_);
+  for (int row = 0; row < 20; ++row) {
+    writer_->appendScalar(handle_, row, static_cast<double>(row));
+  }
+  (void)manager().dataEngine().commitChunks(writer_->flushAll());
+  ASSERT_TRUE(refill.recomputeProcessors().has_value());
+  refill.commit();
+  ASSERT_FALSE(manager().batchEngine().isStale(recipe.id));
+
+  manager().updateIngest(token_, kRows, kRows);
+  EXPECT_FALSE(manager().batchEngine().isStale(recipe.id)) << "the rule runs again over the rows its replay covered";
+}
+
+TEST_F(ProgressivePublishTest, AReloadPublishesItsRowsWithoutRunningRulesOverThemBeforeItEnds) {
+  loadRows(0, 10);
+  session_->catalogModel().rebuildFromDatastore();
+  const PJ::BatchEngine::GeneratorRecipe recipe = markerOnEverySample();
+  ASSERT_TRUE(manager().batchEngine().upsertGenerator(recipe).has_value());
+
+  PJ::RefillGuard refill = manager().beginRefill(dataset_);
+  for (int row = 0; row < 5; ++row) {
+    writer_->appendScalar(handle_, row, static_cast<double>(row));
+  }
+  (void)manager().dataEngine().commitChunks(writer_->flushAll());
+  manager().updateIngest(token_, 5, kRows);
+  EXPECT_FALSE(manager().batchEngine().isStale(recipe.id)) << "the rule would run over a half-reloaded series";
 }
 
 // --- One dataset label on every surface ---

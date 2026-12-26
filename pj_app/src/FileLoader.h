@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <vector>
 
 #include "DialogWatch.h"
 #include "LoadInput.h"
@@ -40,11 +41,11 @@ class ObjectIngestPolicyResolver;
 
 namespace PJ {
 
-class TransformService;
 class CatalogModel;
 class BrowserFileStore;
 class DataSourceRuntimeHost;
 class ExtensionCatalogService;
+struct RuntimeDataSourcePlugin;
 
 // Defined in FileLoader.cpp.
 struct PluginMessageGate;
@@ -76,6 +77,31 @@ struct LoadBatch {
   BatchDialogMode mode = BatchDialogMode::kShowFirst;
   QSet<QString> prompted;   // manifest ids of the loaders whose dialog this batch accepted (their settings saved)
   QSet<QString> cancelled;  // manifest ids of the loaders whose dialog was cancelled: their other files are cancelled
+  // Extension -> manifest id of the loader that reads the batch's files of that type, for the extensions several
+  // installed loaders claim. Filled by the batch question, or by the first file's loader choice.
+  QHash<QString, QString> loaders;
+  QSet<QString> declined;  // extensions whose loader choice was cancelled: their other files are cancelled
+};
+
+// One installed loader offered when several claim a file type.
+struct LoaderChoice {
+  QString manifest_id;
+  QString name;
+  bool has_dialog = false;  // PJ_DATA_SOURCE_CAPABILITY_HAS_DIALOG
+};
+
+// The loaders for one file type of a batch. `choices` has several entries when the user picks; one otherwise.
+struct ExtensionLoaders {
+  QString extension;  // normalized, with the dot
+  int file_count = 0;
+  std::vector<LoaderChoice> choices;  // catalog order
+  QString preselected;                // manifest id: this session's pin, else the last pick, else the first
+};
+
+// A loader choice: the manifest id, and whether it holds for the rest of this run without asking again.
+struct LoaderAnswer {
+  QString manifest_id;
+  bool this_session = false;
 };
 
 // For callers that already know the plugin and its config (layout replay, Replace, agents).
@@ -107,9 +133,9 @@ struct LoadHints {
   bool require_replacement = false;
   // Put before the plugin dialog's title (e.g. "An AI agent asked you to choose: "), so the user knows who opened it.
   QString dialog_title_prefix{};
-  // Asked when the request leaves the queue and again once its dialog is accepted: false cancels the load
-  // (kCancelled, no fileLoaded/fileLoadFailed) before anything is applied. For a caller whose right to load can lapse
-  // while it waits (an MCP agent's revoked token).
+  // Asked when the request leaves the queue, after the loader choice and again once its dialog is accepted: false
+  // cancels the load (kCancelled, no fileLoaded/fileLoadFailed) before anything is applied. For a caller whose right to
+  // load can lapse while it waits (an MCP agent's revoked token).
   std::function<bool()> still_allowed{};
   // Told when this load's plugin dialog opens and when it is gone; closing it cancels the load.
   dialog_presenter::DialogWatch on_dialog{};
@@ -123,7 +149,7 @@ using LoadRequestId = quint64;
 enum class LoadOutcome {
   kLoaded,     // fileLoaded fired for this request
   kFailed,     // fileLoadFailed carried the reason
-  kCancelled,  // user stop (keep or discard), config-dialog reject, queued cancel, or shutdown
+  kCancelled,  // user stop (keep or discard), loader-choice or config-dialog reject, queued cancel, or shutdown
 };
 
 // Picks the DataSource plugin for a file, runs its dialog and ingests into the SessionManager, one request at a time.
@@ -142,14 +168,24 @@ class FileLoader : public QObject {
   void openFromDialog(QWidget* dialog_parent);
 
   // Each file reports its own failures; one bad file does not stop the rest. Two or more files go through the batch
-  // question (setBatchAsker) when it can change something (batchRepeatsADialog), and a loader whose dialog is then
-  // cancelled cancels its other files.
+  // question (setBatchAsker) when it can change something (batchAsks): it also picks the loader of each file type
+  // several loaders claim. A loader whose dialog is then cancelled cancels its other files.
   void loadFiles(const QStringList& paths, QWidget* dialog_parent);
 
-  // True when a loader with a configuration dialog would get two or more of `paths`, each file's loader being the
-  // first match for its extension, as beginLoad picks it without a layout hint. Otherwise the batch question changes
-  // nothing.
-  [[nodiscard]] bool batchRepeatsADialog(const QStringList& paths) const;
+  // Per file type of `paths`, the installed loaders and the one preselected, in first-seen order. Types no loader
+  // claims are left out.
+  [[nodiscard]] std::vector<ExtensionLoaders> loadersFor(const QStringList& paths) const;
+
+  // True when the batch question changes something: a file type of `extensions` offers a loader choice, or a loader
+  // with a configuration dialog would get two or more of the files (each type read by its preselected loader).
+  [[nodiscard]] static bool batchAsks(const std::vector<ExtensionLoaders>& extensions);
+  // The dialog-repeat half of batchAsks, for the loaders `chosen` names (extension -> manifest id; others preselected).
+  [[nodiscard]] static bool batchRepeatsADialog(
+      const std::vector<ExtensionLoaders>& extensions, const QHash<QString, QString>& chosen = {});
+
+  // Records a loader choice for `extension`: the next question preselects it, and `this_session` stops asking until
+  // the app exits. Persisted name: "FileLoader/lastLoader/<extension>".
+  void rememberLoader(const QString& extension, const LoaderAnswer& answer);
 
   // The local regular files among a drag's URLs, in order.
   [[nodiscard]] static QStringList droppedFilePaths(const QMimeData& mime);
@@ -199,10 +235,25 @@ class FileLoader : public QObject {
 
   // Asked once when loadFiles gets two or more files: `done` receives the batch shared by their requests, or null to
   // load none of them. The shell injects BatchLoadDialog. Unset: each file loads on its own.
+  // `extensions` is loadersFor(paths). The answered batch carries LoadBatch::loaders for the types with a choice;
+  // `this_session` pins them like a LoaderAnswer.
   using BatchAsker = std::function<void(
-      QWidget* parent, const QStringList& paths, std::function<void(std::shared_ptr<LoadBatch>)> done)>;
+      QWidget* parent, const QStringList& paths, const std::vector<ExtensionLoaders>& extensions,
+      std::function<void(std::shared_ptr<LoadBatch> batch, bool this_session)> done)>;
   void setBatchAsker(BatchAsker asker) {
     batch_asker_ = std::move(asker);
+  }
+
+  // Asked when several loaders claim a file's extension and neither the hints, the batch nor this session's pin
+  // name an installed one: `done` receives the choice, or nullopt to cancel the load. Returns a function that closes
+  // a still-open question (its `done` is then never called). Never asked for a load without a dialog parent or with
+  // kNever (layout import, agents): those take the preselected loader and say so in the diagnostics. The shell
+  // injects LoaderChoiceDialog. Unset: the preselected loader loads.
+  using LoaderChooser = std::function<std::function<void()>(
+      QWidget* parent, const QString& file_name, const ExtensionLoaders& loaders,
+      std::function<void(std::optional<LoaderAnswer>)> done)>;
+  void setLoaderChooser(LoaderChooser chooser) {
+    loader_chooser_ = std::move(chooser);
   }
 
   // Receives load failures and the plugin's messages; unset logs only. A load in flight keeps the sink it started with.
@@ -258,18 +309,13 @@ class FileLoader : public QObject {
   // Call before the session or datastore is torn down; the destructor calls it too. The loader stays reusable.
   void joinForShutdown();
 
-  // Unset: no TF ingest.
-#ifdef PJ_WITH_SCENE3D
-  void setTransformService(PJ::TransformService* service) {
-    transform_service_ = service;
-  }
-#endif
+  // "Remove all Datasets": joinForShutdown, then queueDrained when it ended a load, since the window lives on and
+  // what waits for the queue to drain (the stop dialog, the ingest strip) must hear it.
+  void discardAll();
 
   // The source identity a dataset was loaded from, from SessionManager's registry; empty for datasets no load
-  // tracked (streaming, tests, untracked ids).
+  // tracked (streaming, tests, removed datasets).
   [[nodiscard]] QString sourcePathForDataset(DatasetId dataset_id) const;
-  // Safe for unknown ids.
-  void untrackDataset(DatasetId dataset_id);
 
   // Exact match for browser-upload identities, canonical path identity otherwise. Use it instead of path equality.
   [[nodiscard]] static bool sameSourceIdentity(const QString& lhs, const QString& rhs);
@@ -323,6 +369,9 @@ class FileLoader : public QObject {
       const QString& captured_config_json);
 
  private:
+  // SessionManager::datasetRemoved: the load writing into `dataset_id` (the single load, or the fan-out entry in
+  // flight) ends as a discard, quietly; its writes into the erased dataset fail meanwhile and are no load failure.
+  void discardLoadInto(DatasetId dataset_id);
 #ifdef PJ_TARGET_WASM
   // Must run in a user-activation turn: the browser refuses a picker opened later.
   void loadFromBrowserPicker(QWidget* dialog_parent, LoadHints hints);
@@ -340,15 +389,6 @@ class FileLoader : public QObject {
   // Owns the GUI prologue's coroutine frame, which holds the file lease, plugin handle, rollback state and dialog
   // inputs while the plugin dialog is open (no nested event loop).
   struct BeginLoadTask;
-
-  // Erases a dataset an abandoned load created: TF first (invalidateDataset walks listTopics, which eviction
-  // empties), then objects and the catalog item (no tombstone), then SessionManager::removeDataset, never the engine
-  // directly, so the time origin is re-evaluated. remove_from_catalog=false for a dataset already tombstoned;
-  // remove_dependent_processors=false keeps the processors reading it for a restore that rebinds them. Rebuilds the
-  // catalog when a removed processor's output lived in another dataset.
-  void removeCreatedDataset(
-      DatasetId dataset_id, bool evict_objects = true, bool remove_from_catalog = true,
-      bool remove_dependent_processors = true);
 
   // GUI thread: publishes the committed rows and TF, and advances the progress signals. `dataset_id` is the load's,
   // never the token's: a producer may tick without a start (the C ABI forwards the two independently), leaving the
@@ -380,6 +420,10 @@ class FileLoader : public QObject {
 
   // Emits queueDrained when the queue empties with no prologue or worker left.
   void startNext();
+  // The loaders `matches` (catalog order) offer for `extension`, preselecting this session's pin, else the last pick,
+  // else the first.
+  [[nodiscard]] ExtensionLoaders extensionLoaders(
+      const QString& extension, const std::vector<const RuntimeDataSourcePlugin*>& matches, int file_count) const;
   // The GUI prologue: resolves the plugin, awaits its dialog without a nested event loop, then hands off to the
   // worker or finishes.
   [[nodiscard]] BeginLoadTask beginLoad(LoadRequest request);
@@ -408,6 +452,9 @@ class FileLoader : public QObject {
   CatalogModel& catalog_;
   FilePicker file_picker_;
   BatchAsker batch_asker_;
+  LoaderChooser loader_chooser_;
+  // Extension -> manifest id the user pinned for this run ("Don't ask again this session"); never persisted.
+  QHash<QString, QString> session_loaders_;
   DiagnosticSink diagnostic_sink_;
   std::shared_ptr<BrowserFileStore> browser_file_store_;
   QHash<QString, QString> browser_content_sha256_;
@@ -417,9 +464,6 @@ class FileLoader : public QObject {
   // Every staged browser upload's identity (loaded or picked in a plugin dialog), by backing path: a failed read
   // reports the path. Removed at its first failed read.
   QHash<QString, QString> browser_identity_by_path_;
-#ifdef PJ_WITH_SCENE3D
-  PJ::TransformService* transform_service_ = nullptr;
-#endif
 
   std::deque<LoadRequest> queue_;
   std::unique_ptr<BeginLoadTask> begin_load_task_;
@@ -427,6 +471,10 @@ class FileLoader : public QObject {
   // The fan-out entry whose start() runs now: a frame local, reached here by cancelCurrent / joinForShutdown to wake
   // a progress-silent plugin. GUI thread only; the worker never reads it.
   DataSourceRuntimeHost* active_fanout_ingest_ = nullptr;
+  // That entry's dataset and row-stop slot, meaningful while active_fanout_ingest_ is set: a removal of the dataset
+  // stops the entry as its row's bin does.
+  DatasetId active_fanout_dataset_ = 0;
+  std::shared_ptr<std::atomic<int>> active_fanout_entry_stop_;
   // Removed as each entry ends; shutdown ends any survivor.
   std::unordered_map<DatasetId, IngestToken> fanout_ingest_tokens_;
   // The plugin question open now; shutdown rejects it before joining a worker that may wait on it. Shared: the

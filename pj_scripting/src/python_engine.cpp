@@ -78,6 +78,8 @@ py::dict makeFilterNamespace() {
 
   py::dict ns;
   ns["__builtins__"] = gated;
+  // `pj.time_origin`: None until the node publishes it (FilterInstance::setTimeOrigin).
+  ns["pj"] = py::module_::import("types").attr("SimpleNamespace")(py::arg("time_origin") = py::none());
   return ns;
 }
 
@@ -115,14 +117,41 @@ std::string attrString(const py::object& obj, const char* name, const std::strin
   return py::str(v).cast<std::string>();
 }
 
+// The class's `join` setting: only a str counts, so a class that has a method or a number under that name is read
+// as having none.
+std::string joinAttr(const py::object& cls) {
+  if (!py::hasattr(cls, "join")) {
+    return "exact";
+  }
+  py::object v = cls.attr("join");
+  return py::isinstance<py::str>(v) ? v.cast<std::string>() : "exact";
+}
+
+// A class attribute that is an int or a float (not a bool) a double can hold, else 0.
+double numberAttr(const py::object& cls, const char* name) {
+  if (!py::hasattr(cls, name)) {
+    return 0.0;
+  }
+  py::object v = cls.attr(name);
+  if (py::isinstance<py::bool_>(v) || !(py::isinstance<py::int_>(v) || py::isinstance<py::float_>(v))) {
+    return 0.0;
+  }
+  try {
+    return v.cast<double>();
+  } catch (const py::cast_error&) {
+    return 0.0;  // an int past a double's range
+  }
+}
+
 // One live Python filter: owns the module namespace (keepalive) and the instance
 // object. All py-object touches happen under the GIL.
 class PythonFilterInstance final : public FilterInstance {
  public:
   PythonFilterInstance(
-      py::dict ns, py::object instance, std::shared_ptr<native::MemoryBudget> memory, std::uint64_t call_millis,
-      bool text_output)
+      py::dict ns, py::object pj, py::object instance, std::shared_ptr<native::MemoryBudget> memory,
+      std::uint64_t call_millis, bool text_output)
       : ns_(std::move(ns)),
+        pj_(std::move(pj)),
         instance_(std::move(instance)),
         memory_(std::move(memory)),
         call_millis_(call_millis),
@@ -134,6 +163,7 @@ class PythonFilterInstance final : public FilterInstance {
     ScriptCallScope scope(memory_, call_millis_, detail::Profile::kCompatible);
     detail::ClearedOnExit cleared(ns_);
     instance_ = py::object();
+    pj_ = py::object();
   }
 
   PythonFilterInstance(const PythonFilterInstance&) = delete;
@@ -145,6 +175,19 @@ class PythonFilterInstance final : public FilterInstance {
 
   MimoResult calculateMimo(double t, PJ::Span<const InputValue> inputs) override {
     return guarded("calculate()", MimoResult{true, {}, {}}, [&]() { return runCalculateMimo(t, inputs); });
+  }
+
+  // Runs no script code (`pj_` is the namespace object the host made, whatever the script rebinds), so no call scope.
+  void setTimeOrigin(std::int64_t origin_ns) override {
+    if (failed_) {
+      return;
+    }
+    py::gil_scoped_acquire gil;
+    try {
+      pj_.attr("time_origin") = py::int_(origin_ns);
+    } catch (const py::error_already_set& e) {
+      fail(e.what());
+    }
   }
 
   void reset() override {
@@ -306,7 +349,8 @@ class PythonFilterInstance final : public FilterInstance {
     error_ = std::move(msg);
   }
 
-  py::dict ns_;  // module namespace, kept alive
+  py::dict ns_;    // module namespace, kept alive
+  py::object pj_;  // the `pj` namespace makeFilterNamespace made
   py::object instance_;
   std::shared_ptr<native::MemoryBudget> memory_;  // this instance's live bytes, across calls
   std::uint64_t call_millis_;
@@ -388,6 +432,9 @@ class PythonEngine final : public ScriptEngine {
       fc.description = attrString(cls, "description", "");
       fc.version = attrString(cls, "version", "");
       fc.output_kind = attrString(cls, "output", "double");
+      fc.join = joinAttr(cls);
+      fc.clock_input = numberAttr(cls, "clock_input");
+      fc.max_age = numberAttr(cls, "max_age");
       fc.source = source;
       fc.origin = origin;
       return std::vector<FilterClass>{std::move(fc)};
@@ -401,6 +448,7 @@ class PythonEngine final : public ScriptEngine {
       bool text_output) const {
     try {
       py::dict nsd = makeFilterNamespace();
+      py::object pj = nsd["pj"];  // before the module runs: its top level may rebind the name
       detail::ClearedOnExit cleared(nsd);
       detail::runCode(code, nsd);
       if (!nsd.contains("T")) {
@@ -422,7 +470,8 @@ class PythonEngine final : public ScriptEngine {
       }
       cleared.release();
       return std::unique_ptr<FilterInstance>(std::make_unique<PythonFilterInstance>(
-          std::move(nsd), std::move(instance), std::move(memory), limits_.python_call_millis, text_output));
+          std::move(nsd), std::move(pj), std::move(instance), std::move(memory), limits_.python_call_millis,
+          text_output));
     } catch (const std::exception& e) {
       return PJ::unexpected(std::string("Python error: ") + detail::pythonErrorText(e));
     }

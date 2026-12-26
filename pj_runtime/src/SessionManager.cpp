@@ -41,6 +41,7 @@
 #include "pj_runtime/MarkerTopics.h"
 #include "pj_runtime/OnDemandService.h"
 #include "pj_runtime/TransformService.h"
+#include "pj_runtime/TsanAnnotations.h"
 #include "pj_scripting/filter_catalogue.h"
 #include "pj_scripting/script_engine.h"
 #include "pj_scripting/video_frame_source.h"
@@ -191,12 +192,15 @@ SessionManager::SessionManager(QObject* parent)
           changes.first = first->timestamp;
         }
         for (SeriesCursor cursor = values->samples(Range<Timestamp>{start, end}); cursor.valid(); cursor.advance()) {
+          const Timestamp ts = cursor.current().timestamp;
+          if (!changes.instants.empty() && changes.instants.back() == ts) {
+            continue;
+          }
           if (changes.instants.size() == limit) {
             changes.over_limit = true;
-            changes.instants.clear();
             break;
           }
-          changes.instants.push_back(cursor.current().timestamp);
+          changes.instants.push_back(ts);
         }
         return changes;
       };
@@ -210,10 +214,10 @@ SessionManager::SessionManager(QObject* parent)
     return epoch != epochs_.end() ? epoch->second : uint64_t{0};
   };
   on_demand.scheduling.published = [this](const std::string& key) {
-    emit derivedEntriesPublished(QString::fromStdString(key), on_demand_->history().topicsOf(key));
+    emit derivedEntriesPublished(QString::fromStdString(key), on_demand_->topicsOf(key));
   };
   on_demand.scheduling.state_changed = [this](const std::string& key) {
-    emit derivedStateChanged(QString::fromStdString(key), on_demand_->history().topicsOf(key));
+    emit derivedStateChanged(QString::fromStdString(key), on_demand_->topicsOf(key));
   };
   on_demand.installed = [this](const std::string& key, const std::vector<ObjectTopicId>& retired) {
     if (!retired.empty()) {
@@ -228,6 +232,8 @@ SessionManager::SessionManager(QObject* parent)
   on_demand.series_state_changed = [this](const std::string& key) {
     emit seriesStateChanged(QString::fromStdString(key));
   };
+  on_demand.transforms_published = [this](DatasetId dataset) { publishDatasetTransforms(dataset); };
+  on_demand.transforms_rebuilt = [this](DatasetId dataset) { rebuildDatasetTransforms(dataset); };
   on_demand_ = std::make_unique<OnDemandService>(
       object_store_, data_engine_, *engine_pool_, *in_flight_budget_, std::move(on_demand));
   // A whole-series read (a plugin's `read_series_arrow`, a marker rule's input) on the GUI thread finishes a
@@ -235,8 +241,7 @@ SessionManager::SessionManager(QObject* parent)
   // thread gets the transform's current rows (no blocking hop) and posts its series request.
   data_engine_.setCompleteReadBarrier([this, owner = QThread::currentThread()](TopicId topic) {
     if (QThread::currentThread() != owner) {
-      QMetaObject::invokeMethod(
-          this, [this, topic] { on_demand_->series().requestTopic(topic); }, Qt::QueuedConnection);
+      tsan::invokeQueued(this, [this, topic] { on_demand_->series().requestTopic(topic); });
       return;
     }
     processor_service_->finishPendingMaterialization(topic);
@@ -249,6 +254,8 @@ SessionManager::SessionManager(QObject* parent)
   connect(batch_engine_.get(), &BatchEngine::markersPublished, this, &SessionManager::notifyMarkersChanged);
   // A changed transform output (edit, finished replay, removal) makes the marker rules reading it stale. A restore's
   // own changes name only the outputs it replaces, so they never touch a rule it keeps.
+  processor_service_->setSettledSink([this](bool /*settled*/) { notifyDerivedSettledIfChanged(); });
+  on_demand_->materializeQueue().setChangedSink([this] { notifyDerivedSettledIfChanged(); });
   processor_service_->setOutputsChangedSink([this](const std::vector<std::string>& names, DatasetId dataset) {
     if (batch_engine_ && batch_engine_->hasGenerators()) {
       (void)batch_engine_->recomputeForChangedInputs(names, dataset);
@@ -307,6 +314,10 @@ std::unordered_set<TopicId> SessionManager::derivedScalarTopics(bool ephemeral_o
 void SessionManager::setTransformService(TransformService* service) {
   transform_service_ = service;
   held_tf_.clear();
+}
+
+TransformService* SessionManager::transformService() const {
+  return transform_service_.data();
 }
 
 void SessionManager::setTfClock(std::function<std::chrono::steady_clock::time_point()> clock) {
@@ -935,7 +946,70 @@ std::vector<TopicId> SessionManager::commitChunks(std::vector<std::pair<TopicId,
   return changed;
 }
 
+void SessionManager::publishDatasetRows(DatasetId dataset_id) {
+  std::vector<TopicId> ids = data_engine_.listTopics(dataset_id);
+  // A refill (an in-place reload) replays its processors and rules over the whole new data when the load ends
+  // (RefillGuard::recomputeProcessors, then RefillGuard::commit or its rollback); run over a partial refill, they would
+  // compute from half-reloaded rows.
+  if (!refillOpen(dataset_id)) {
+    const std::vector<TopicId> outputs =
+        processor_service_ ? processor_service_->advanceSliced(ids) : std::vector<TopicId>{};
+    recomputeMarkersForChanged(ids, dataset_id);
+    ids.insert(ids.end(), outputs.begin(), outputs.end());
+  }
+  notifyIngest(QVector<TopicId>(ids.begin(), ids.end()), /*live=*/false, dataset_id);
+  // The rows first, then the TF. After the announcement, whose observers may remove the dataset.
+  publishDatasetTransforms(dataset_id);
+}
+
+void SessionManager::publishDatasetTransforms(DatasetId dataset_id) {
+  syncDatasetTransforms(dataset_id, /*rebuild=*/false);
+}
+
+void SessionManager::rebuildDatasetTransforms(DatasetId dataset_id) {
+  syncDatasetTransforms(dataset_id, /*rebuild=*/true);
+}
+
+void SessionManager::syncDatasetTransforms(DatasetId dataset_id, bool rebuild) {
+  if (transform_service_ == nullptr || refillOpen(dataset_id)) {
+    return;
+  }
+  {
+    const auto lock = data_engine_.lockEngine();  // a toolbox worker creates datasets under it
+    if (data_engine_.getDataset(dataset_id) == nullptr) {
+      return;
+    }
+  }
+  if (rebuild || !tfIngesting(dataset_id)) {
+    held_tf_.erase(dataset_id);
+  }
+  if (rebuild) {
+    transform_service_->rebuildFromStore(dataset_id);
+  } else {
+    transform_service_->publishTransforms(dataset_id);
+  }
+}
+
+bool SessionManager::derivedSettled() const {
+  return (processor_service_ == nullptr || !processor_service_->materializationPending()) &&
+         (on_demand_ == nullptr || on_demand_->materializeQueue().idle());
+}
+
+void SessionManager::notifyDerivedSettledIfChanged() {
+  const bool settled = derivedSettled();
+  if (std::exchange(derived_settled_, settled) != settled) {
+    emit derivedSettledChanged(settled);
+  }
+}
+
 void SessionManager::notifyIngest(QVector<TopicId> ids, bool live, std::optional<DatasetId> dataset) {
+  if (dataset.has_value()) {
+    // A toolbox worker creates datasets under the engine lock.
+    const auto lock = data_engine_.lockEngine();
+    if (data_engine_.getDataset(*dataset) == nullptr) {
+      return;
+    }
+  }
   std::unordered_set<DatasetId> datasets = refreshDatasetMinTimestampsForTopics(ids);  // also resets global_min_cache_
   // Object-only ingest carries no scalar TopicIds: recompute the origin before the empty, non-live signal is dropped.
   notifyGlobalTimeReferenceIfChanged();
@@ -957,7 +1031,15 @@ void SessionManager::notifyIngest(QVector<TopicId> ids, bool live, std::optional
 }
 
 void SessionManager::notifyStreamEnded(DatasetId dataset_id) {
+  // The hold-join transforms emit the rows they held back for the stream's other inputs: before the dataset's
+  // on-demand series take their last pass, so they read those rows too.
+  const std::vector<TopicId> outputs = processor_service_->setDatasetLive(dataset_id, /*live=*/false);
   on_demand_->series().endLive(dataset_id);
+  on_demand_->transforms().endLive(dataset_id);
+  if (!outputs.empty()) {
+    recomputeMarkersForChanged(outputs, /*scope=*/0);  // an output may belong to another dataset
+    notifyIngest(QVector<TopicId>(outputs.begin(), outputs.end()), /*live=*/false);
+  }
 }
 
 SessionManager::ActiveIngestEntry* SessionManager::liveEntry(IngestToken token) {
@@ -1013,8 +1095,7 @@ void SessionManager::updateIngest(IngestToken token, quint64 current, quint64 to
   // Publish the flushed rows ahead of every gate below: data is never dropped because a lifecycle call arrived out of
   // order, the token was superseded mid-flush, or no beginIngest ran. Only the lifecycle signal is gated.
   if (token.dataset_id != 0) {
-    const auto ids = data_engine_.listTopics(token.dataset_id);
-    notifyIngest(QVector<TopicId>(ids.begin(), ids.end()), /*live=*/false);
+    publishDatasetRows(token.dataset_id);
   }
 
   ActiveIngestEntry* entry = liveEntry(token);
@@ -1029,9 +1110,15 @@ void SessionManager::updateIngest(IngestToken token, quint64 current, quint64 to
 }
 
 void SessionManager::endIngest(IngestToken token, IngestOutcome outcome) {
+  if (liveEntry(token) == nullptr) {
+    return;  // stale (superseded by a newer begin) or already terminal
+  }
+  // A producer's final flush lands after its last progress tick. The publish emits synchronously: an observer may
+  // supersede or end this ingest inside it, so the entry is looked up again after.
+  publishDatasetRows(token.dataset_id);
   ActiveIngestEntry* entry = liveEntry(token);
   if (entry == nullptr) {
-    return;  // stale (superseded by a newer begin) or already terminal
+    return;
   }
 
   if (entry->cancel_requested) {
@@ -1187,8 +1274,10 @@ RefillGuard::RefillGuard(SessionManager& session, DatasetId dataset_id) : sessio
   // bindings so a rollback can reinstate the parser that wrote the bytes it restores.
   object_parser_snapshot_ = session.snapshotObjectTopicParsers(prior_object_topic_ids_);
 
-  // (0) A marker run staged from the old data would publish into the refilling dataset.
+  // (0) A marker run staged from the old data would publish into the refilling dataset, and a processor stepped over
+  //     the half-reloaded rows would compute from them: both replay when the refill ends.
   session.batchEngine().cancelRunsOn(dataset_id);
+  session.dataProcessorService().dropBacklogOf(replaced_source_topic_ids_);
   //     On-demand results go before the detach, so a rollback cannot bring back one of the old meaning, and nothing is
   //     served from detached or partial data until commit or rollback.
   session.suspendOnDemand(dataset_id);
@@ -1257,6 +1346,9 @@ void RefillGuard::commit() {
   // The content now comes from another source, so the old provenance is stale (a promoted cloud dataset refilled from
   // a local file must not keep the cloud descriptor). A rollback never reaches commit and keeps it.
   if (session_ != nullptr) {
+    // After pruneVanishedTopics and the caller's catalog rebuild: a rule reading a topic the reload no longer has
+    // fails as a fresh run of it does instead of drawing nothing.
+    rerunMarkerRules();
     session_->detachSourceRecord(dataset_id_);
     // The new load's document, if any, is published at its own commit seam.
     session_->clearDatasetMetadata(dataset_id_);
@@ -1291,9 +1383,15 @@ void SessionManager::publishSharedMarkersToNewDatasets() {
 }
 
 void SessionManager::recomputeMarkersForChanged(const std::vector<TopicId>& changed, DatasetId scope) {
-  if (!batch_engine_ || !batch_engine_->hasGenerators()) {
-    return;
+  // Stamped with no rule too: a rule's first tick then compares against the rows its install run read.
+  const std::vector<std::string> moved = stampMarkerInputs(changed);
+  // Never pass an empty list: recomputeForChangedInputs reads it as "every input".
+  if (batch_engine_ && batch_engine_->hasGenerators() && !moved.empty()) {
+    (void)batch_engine_->recomputeForChangedInputs(moved, scope);
   }
+}
+
+std::vector<std::string> SessionManager::stampMarkerInputs(const std::vector<TopicId>& changed) {
   std::vector<std::string> moved;
   {
     const auto lock = data_engine_.lockEngine();
@@ -1317,17 +1415,13 @@ void SessionManager::recomputeMarkersForChanged(const std::vector<TopicId>& chan
       moved.push_back(metadata.name);
     }
   }
-  // Never pass an empty list: recomputeForChangedInputs reads it as "every input".
-  if (!moved.empty()) {
-    (void)batch_engine_->recomputeForChangedInputs(moved, scope);
-  }
+  return moved;
 }
 
 Status RefillGuard::recomputeProcessors() {
   if (session_ == nullptr) {
     return PJ::okStatus();
   }
-  // Processors first: a marker rule reading a transform output runs over the recomputed output.
   if (!replaced_source_topic_ids_.empty()) {
     auto outputs = session_->dataProcessorService().rebindAndRecomputeForReplacedSources(replaced_source_topic_ids_);
     if (!outputs.has_value()) {
@@ -1337,13 +1431,20 @@ Status RefillGuard::recomputeProcessors() {
       session_->notifyIngest(QVector<TopicId>(outputs->begin(), outputs->end()), /*live=*/false);
     }
   }
-  // A reload may rename or drop a rule's inputs, so every rule bound to the dataset re-runs. pruneVanishedTopics
-  // exempts marker topics, so the republished set lands on a surviving topic.
-  if (session_->batch_engine_ && session_->batch_engine_->hasGenerators() &&
-      !session_->batch_engine_->recomputeForDataset(dataset_id_).empty()) {
+  return PJ::okStatus();
+}
+
+void RefillGuard::rerunMarkerRules() {
+  // A reload or a rollback may rename or drop a rule's inputs, so every rule bound to the dataset re-runs, after the
+  // processors, so a rule reading their outputs reads the replayed ones. pruneVanishedTopics exempts marker topics, so
+  // the republished set lands on a surviving topic.
+  const bool republished =
+      session_->batchEngine().hasGenerators() && !session_->batchEngine().recomputeForDataset(dataset_id_).empty();
+  // The replay covered the dataset's rows: stamped now, the load's end does not run the rules again over them.
+  (void)session_->stampMarkerInputs(session_->data_engine_.listTopics(dataset_id_));
+  if (republished) {
     session_->notifyMarkersChanged();
   }
-  return PJ::okStatus();
 }
 
 void RefillGuard::pruneVanishedTopics() {
@@ -1426,17 +1527,15 @@ void RefillGuard::rollback() {
     });
   }
   session_->restoreObjectTopicParsers(std::move(object_parser_snapshot_));
-  // Markers published during the refill described the attempted data, and the shared all-datasets set lives outside
-  // the snapshot: re-run over the restored data.
-  if (session_->batchEngine().hasGenerators() && !session_->batchEngine().recomputeForDataset(dataset_id_).empty()) {
-    session_->notifyMarkersChanged();
-  }
   // A failed tentative replay may have reset operator state; replaying over the restored raw data repairs it.
   if (auto replayed = session_->dataProcessorService().rebindAndRecomputeForReplacedSources(replaced_source_topic_ids_);
       !replayed.has_value()) {
     qCWarning(lcSession).noquote() << "RefillGuard rollback processor replay failed:"
                                    << QString::fromStdString(replayed.error());
   }
+  // Markers published during the refill described the attempted data, and the shared all-datasets set lives outside
+  // the snapshot.
+  rerunMarkerRules();
   session_->closeRefill(dataset_id_);
   const std::vector<TopicId> current = session_->dataEngine().listTopics(dataset_id_);
   session_->notifyIngest(QVector<TopicId>(current.begin(), current.end()), /*live=*/false);
@@ -1523,8 +1622,113 @@ void SessionManager::replaceDataset(
   resumeOnDemandLater(primary_id);
 }
 
+void SessionManager::clearDatasetData(DatasetId dataset_id) {
+  Q_ASSERT(thread() == QThread::currentThread());
+  {
+    const auto lock = data_engine_.lockEngine();
+    if (data_engine_.getDataset(dataset_id) == nullptr) {
+      return;
+    }
+  }
+
+  const std::vector<TopicId> all_scalar_topics = data_engine_.listTopics(dataset_id);
+  // Exclude only processor outputs (not on-demand series topics): a filter or transform reading an on-demand series
+  // topic in this dataset must also reset its state and clear any cross-dataset outputs.
+  const std::unordered_set<TopicId> processor_outputs =
+      processor_service_ ? processor_service_->processorOutputTopics() : std::unordered_set<TopicId>{};
+  std::vector<TopicId> source_scalar_topics;
+  source_scalar_topics.reserve(all_scalar_topics.size());
+  for (const TopicId topic_id : all_scalar_topics) {
+    if (!processor_outputs.contains(topic_id)) {
+      source_scalar_topics.push_back(topic_id);
+    }
+  }
+
+  // Cross-dataset processors reading `dataset_id` can output into another dataset: drop those adapters' caches too
+  // before recomputeBatch detaches their output chunks.
+  std::vector<DatasetId> affected_datasets{dataset_id};
+  if (processor_service_ && !source_scalar_topics.empty()) {
+    const std::vector<TopicId> dep_outputs = processor_service_->dependentProcessorOutputs(source_scalar_topics);
+    if (!dep_outputs.empty()) {
+      const auto lock = data_engine_.lockEngine();
+      for (const TopicId out_id : dep_outputs) {
+        if (const TopicStorage* storage = data_engine_.getTopicStorage(out_id); storage != nullptr) {
+          const DatasetId out_ds = storage->descriptor().dataset_id;
+          if (std::ranges::find(affected_datasets, out_ds) == affected_datasets.end()) {
+            affected_datasets.push_back(out_ds);
+          }
+        }
+      }
+    }
+  }
+
+  // (0) Cancel in-flight derived work so nothing publishes stale results computed from pre-clear data.
+  if (batch_engine_) {
+    batch_engine_->cancelRunsOn(dataset_id);
+  }
+  suspendOnDemand(dataset_id);
+
+  // (1) Synchronously invalidate plot adapters and scene layers before any chunk deque or object entry is freed.
+  for (const DatasetId affected : affected_datasets) {
+    notifyDatasetAboutToBeReplaced(affected);
+  }
+
+  // (2) Empty both stores in place, keeping dataset, topic ids, columns, schemas and parser bindings intact.
+  data_engine_.clearDatasetChunks(dataset_id);
+  object_store_.clearDataset(dataset_id);
+
+  // (3) Clear TF buffers and cursors (a paused dataset stays paused with a fresh empty tail).
+  if (TransformService* const transforms = transformService(); transforms != nullptr) {
+    transforms->invalidateDataset(dataset_id);
+  }
+
+  // (4) Drop pending work, reset stateful filters and transforms reading this dataset, and replay over emptied inputs.
+  std::vector<TopicId> changed = all_scalar_topics;
+  if (processor_service_ && !source_scalar_topics.empty()) {
+    const std::vector<TopicId> reset_outputs =
+        processor_service_->resetProcessorsForClearedSources(source_scalar_topics);
+    if (!reset_outputs.empty()) {
+      std::unordered_set<TopicId> seen(changed.begin(), changed.end());
+      for (const TopicId out : reset_outputs) {
+        if (seen.insert(out).second) {
+          changed.push_back(out);
+        }
+      }
+    }
+  }
+
+  // (5) Re-stamp marker inputs and re-run marker rules (clears bound markers and updates all_datasets sets).
+  (void)stampMarkerInputs(changed);
+  if (batch_engine_ && batch_engine_->hasGenerators()) {
+    (void)batch_engine_->recomputeForDataset(dataset_id);
+  }
+  notifyMarkersChanged();
+
+  // (6) Drop the cleared dataset's earliest-sample pin so notifyIngest re-bases "Use time offset" cleanly.
+  invalidateDatasetMinTimestamp(dataset_id);
+
+  // (7) Publish empty TF and announce the cleared state to plots, logs, custom widgets, state strips and timelines.
+  publishDatasetTransforms(dataset_id);
+  notifyIngest(QVector<TopicId>(changed.begin(), changed.end()), /*live=*/false, dataset_id);
+  resumeOnDemandLater(dataset_id);
+  emit datasetDataCleared(dataset_id);
+}
+
 std::optional<DatasetMergeReport> SessionManager::mergeDatasets(
     DatasetId anchor, const std::vector<DatasetMergeSource>& sources) {
+  // (0) What the engine would refuse (unknown anchor or source, a source that is the anchor or listed twice) is
+  // refused before anything here changes: the processors detached below would come back on new output topics.
+  std::unordered_set<DatasetId> seen_sources;
+  const bool refused =
+      data_engine_.getDataset(anchor) == nullptr || std::ranges::any_of(sources, [&](const DatasetMergeSource& source) {
+        return source.dataset_id == anchor || data_engine_.getDataset(source.dataset_id) == nullptr ||
+               !seen_sources.insert(source.dataset_id).second;
+      });
+  if (refused) {
+    qCWarning(lcSession) << "mergeDatasets: refused: unknown, repeated or anchor source";
+    return std::nullopt;
+  }
+
   // (1) Adapters bound to the anchor or a source drop their caches of the old values (no event loop runs here). The
   // helper also invalidates the minimum caches, since an object-only merge may notify no scalar topic later.
   notifyDatasetAboutToBeReplaced(anchor);
@@ -1541,17 +1745,25 @@ std::optional<DatasetMergeReport> SessionManager::mergeDatasets(
     suspendOnDemand(dataset);
   }
 
-  // (2) The engine validates the inputs (unknown, duplicate, self source) before mutating, so a failure here leaves it
-  // untouched.
+  // (1b) Every processor reading a source leaves the graph across the fold; the persistent ones come back on the anchor
+  // after (4)'s replay.
+  std::vector<DatasetId> source_ids;
+  for (const auto& source : sources) {
+    source_ids.push_back(source.dataset_id);
+  }
+  DataProcessorService::DetachedProcessors detached = processor_service_->detachProcessorsOf(source_ids);
+
+  // (2) (0) checked what the engine validates, so this succeeds; a failure is an engine invariant breaking.
   DatasetMergeReport report;
   if (auto result = data_engine_.mergeDatasets(anchor, sources); result.has_value()) {
     report = std::move(*result);
   } else {
     qCWarning(lcSession).noquote() << "mergeDatasets:" << QString::fromStdString(result.error());
+    processor_service_->reattachProcessors(std::move(detached));
     for (const DatasetId dataset : contributors) {
       resumeOnDemandLater(dataset);
     }
-    return std::nullopt;  // engine rejected: nothing mutated — let the caller skip the catalog update
+    return std::nullopt;
   }
 
   // The merged result is no contributor's original content: drop every contributor's provenance, the anchor's too.
@@ -1616,6 +1828,20 @@ std::optional<DatasetMergeReport> SessionManager::mergeDatasets(
   for (const TopicId t : report.added_topics) {
     changed.push_back(t);
   }
+  // The consumed rows interleave with the anchor's: its eager filters and transforms replay their inputs, as after a
+  // reload. Marker rules are not run here: (3b) concatenated their sets and marked the anchor's stale, so they re-run
+  // once, coalesced, from the batch engine.
+  if (processor_service_ && !report.modified_topics.empty()) {
+    if (auto outputs = processor_service_->rebindAndRecomputeForReplacedSources(report.modified_topics);
+        outputs.has_value()) {
+      changed.append(QVector<TopicId>(outputs->begin(), outputs->end()));
+    } else {
+      qCWarning(lcSession).noquote() << "mergeDatasets (processors):" << QString::fromStdString(outputs.error());
+    }
+  }
+  // After the replay, which would otherwise run them a second time: the detached filters and transforms, bound to the
+  // anchor by input name, replay over the merged rows as they install, and announce their new outputs themselves.
+  processor_service_->reattachProcessors(std::move(detached));
   notifyIngest(std::move(changed), /*live=*/false);
   return report;
 }
@@ -1759,6 +1985,15 @@ bool SessionManager::removeDataset(DatasetId dataset_id, bool remove_dependent_p
                                      << QString::fromStdString(removed.error());
     }
   }
+  // Before the erase, as the release runs nodes that may still read it; a reminted id must not start out live.
+  if (const std::vector<TopicId> released = processor_service_->setDatasetLive(dataset_id, /*live=*/false);
+      !released.empty()) {
+    recomputeMarkersForChanged(released, /*scope=*/0);  // as at a stream's end
+    notifyIngest(QVector<TopicId>(released.begin(), released.end()), /*live=*/false);
+  }
+  for (const TopicId id : datasetTopicIds(dataset_id)) {
+    marker_input_stamps_.erase(id);
+  }
   data_engine_.removeDataset(dataset_id);
   dataset_source_paths_.erase(dataset_id);
   // A removed dataset's record must not resolve a future query (a reminted id could collide).
@@ -1784,6 +2019,7 @@ bool SessionManager::removeDataset(DatasetId dataset_id, bool remove_dependent_p
   invalidateDatasetMinTimestamp(dataset_id);
   // A pure origin shift reaches no per-topic signal: emit the global reframe.
   notifyGlobalTimeReferenceIfChanged();
+  emit datasetRemoved(dataset_id);
   return removed_processors;
 }
 
@@ -1837,6 +2073,9 @@ void SessionManager::evictObjectTopics(const std::vector<ObjectTopicId>& topic_i
     resumeOnDemandLater(dataset_id);
   }
   notifyGlobalTimeReferenceIfChanged();
+  if (!topic_ids.empty()) {
+    emit objectTopicsEvicted();
+  }
 }
 
 void SessionManager::clearAllObjects() {

@@ -262,6 +262,7 @@ DataSourceRuntimeHost::DataSourceRuntimeHost(
   // The two-engine lockstep of streaming pause/resume: a plugin caching TopicHandle/FieldHandle at start() would find
   // no matching ids in the secondary after the first pause and its worker would die on the next write.
   source_write_host_.setSecondaryEngine(secondary_data_engine_);
+  source_object_write_host_.setSecondaryStore(secondary_object_store_);
   // Values the datastore stores as null (don't fit their column's type) are
   // reported here. Process-wide and idempotent: every host installs the same sink.
   setIngestWarningHandler([](std::string_view message) {
@@ -311,6 +312,7 @@ void DataSourceRuntimeHost::flushAll() {
   source_write_host_.finish();
   // Each parser binding has its own writer with independent open chunks: unflushed, the catalog sees the columns but
   // every curve is empty.
+  std::lock_guard lock(bindings_mu_);
   for (auto& [binding_id, binding] : parser_bindings_) {
     if (binding.write_host != nullptr) {
       binding.write_host->finish();
@@ -320,6 +322,7 @@ void DataSourceRuntimeHost::flushAll() {
 
 void DataSourceRuntimeHost::flushPending() {
   source_write_host_.flushPending();
+  std::lock_guard lock(bindings_mu_);
   for (auto& [binding_id, binding] : parser_bindings_) {
     if (binding.write_host != nullptr) {
       binding.write_host->flushPending();
@@ -379,15 +382,20 @@ std::string DataSourceRuntimeHost::lastError() const {
 }
 
 void DataSourceRuntimeHost::setObjectRetentionBudget(int64_t time_window_ns, size_t max_memory_bytes) {
-  // The active store (the secondary while paused), so the paused tail stays bounded; the frozen store is untouched.
+  // The primary and, while paused, the secondary: the secondary bounds the paused tail, and the primary holds the
+  // budget the resume's flush applies, so a limit raised during the pause still holds for the merged tail. Setting a
+  // budget evicts nothing, so the frozen primary keeps its snapshot until that flush.
   ObjectStore* target = object_store_target_.load();
+  const RetentionBudget budget{.time_window_ns = time_window_ns, .max_memory_bytes = max_memory_bytes};
+  std::lock_guard lock(bindings_mu_);
   for (auto& [_id, binding] : parser_bindings_) {
     if (!binding.object_topic_id.has_value()) {
       continue;
     }
-    target->setRetentionBudget(
-        *binding.object_topic_id,
-        RetentionBudget{.time_window_ns = time_window_ns, .max_memory_bytes = max_memory_bytes});
+    object_store_.setRetentionBudget(*binding.object_topic_id, budget);
+    if (target != &object_store_) {
+      target->setRetentionBudget(*binding.object_topic_id, budget);
+    }
   }
 }
 
@@ -398,6 +406,7 @@ void DataSourceRuntimeHost::setObjectStoreTarget(ObjectStore* target) {
   // Each host's atomic swap lets in-flight pushes finish on the old target; the manager guarantees `target` already
   // has the topics (lockstep mirror).
   source_object_write_host_.setTarget(target);
+  std::lock_guard lock(bindings_mu_);
   for (auto& [_id, binding] : parser_bindings_) {
     if (binding.object_write_host != nullptr) {
       binding.object_write_host->setTarget(target);
@@ -410,6 +419,7 @@ void DataSourceRuntimeHost::setDataEngineTarget(DataEngine* target) {
   // frozen primary.
   data_engine_target_.store(target);
   source_write_host_.setTarget(target);
+  std::lock_guard lock(bindings_mu_);
   for (auto& [_id, binding] : parser_bindings_) {
     if (binding.write_host != nullptr) {
       binding.write_host->setTarget(target);
@@ -689,8 +699,8 @@ bool DataSourceRuntimeHost::cbEnsureParserBinding(
 
       // Mirror into the secondary with the same TopicId: the engines' counters drift whenever the primary gets topics
       // the secondary does not (a file loaded between streams), and a push uses one id against whichever engine is
-      // active. On reuse the secondary may already hold the id: mirror only when absent (name-blind, as the
-      // direct-write mirror).
+      // active. On reuse the secondary may already hold the id: mirror only when absent. The id comes from the
+      // primary, which hands out every topic id, so a twin under it is this topic's.
       if (self->secondary_data_engine_ != nullptr &&
           self->secondary_data_engine_->getTopicStorage(topic_id) == nullptr) {
         auto mirrored = self->secondary_data_engine_->createTopic(
@@ -834,20 +844,31 @@ bool DataSourceRuntimeHost::cbEnsureParserBinding(
       return self->fail(out_error, ("failed to bind parser services: " + status.error()).c_str());
     }
 
+    ParserBinding binding{
+        std::move(registry_builder),
+        std::move(write_host),
+        std::move(object_write_host),
+        std::move(parser),
+        std::string(topic_name),
+        std::move(signature),
+        object_kind,
+        object_topic_id,
+    };
+    binding.object_only = object_topic_id.has_value() && selection.scalar_winner_object_only;
+    binding.log_parser = std::move(log_parser);
     const uint32_t binding_id = self->next_binding_id_++;
-    const auto inserted = self->parser_bindings_.emplace(
-        binding_id, ParserBinding{
-                        std::move(registry_builder),
-                        std::move(write_host),
-                        std::move(object_write_host),
-                        std::move(parser),
-                        std::string(topic_name),
-                        std::move(signature),
-                        object_kind,
-                        object_topic_id,
-                    });
-    inserted.first->second.object_only = object_topic_id.has_value() && selection.scalar_winner_object_only;
-    inserted.first->second.log_parser = std::move(log_parser);
+    {
+      std::lock_guard lock(self->bindings_mu_);
+      // A target swap since the reads above walked the bindings without this one. Read again under the lock the swap
+      // walks under: a swap that ran first is seen here, a later one finds the binding inserted.
+      if (binding.write_host != nullptr) {
+        binding.write_host->setTarget(self->data_engine_target_.load());
+      }
+      if (binding.object_write_host != nullptr) {
+        binding.object_write_host->setTarget(self->object_store_target_.load());
+      }
+      self->parser_bindings_.emplace(binding_id, std::move(binding));
+    }
 
     *out = PJ_parser_binding_handle_t{binding_id};
     qCInfo(lcIngestBind) << "[parser-bind] encoding="
@@ -889,7 +910,7 @@ bool DataSourceRuntimeHost::cbPushMessage(
                             ? self->policy_resolver_.resolve(self->source_id_, binding.topic_name, binding.object_kind)
                             : sdk::ObjectIngestPolicy::kEager;
 
-    // One log context per binding (worker thread; parser_bindings_ is unsynchronized).
+    // One log context per binding, created and read on the push thread only.
     auto lazy_context = [self, &binding]() -> std::shared_ptr<const LazyFetchTopicContext> {
       if (binding.lazy_fetch_context == nullptr) {
         binding.lazy_fetch_context = std::make_shared<const LazyFetchTopicContext>(LazyFetchTopicContext{

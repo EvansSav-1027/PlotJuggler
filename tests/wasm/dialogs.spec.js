@@ -3,7 +3,7 @@
 // browser build: each must open non-blocking and act once the user answers.
 const { test, expect } = require('@playwright/test');
 const { waitForQtApp } = require('./support/app');
-const { clickActiveDialogButton } = require('./support/dialogs');
+const { clickActiveDialogButton, closeWarningsByClick, messageBox, warningDialog } = require('./support/dialogs');
 const { curveRowCenter } = require('./support/geometry');
 const { loadOutcomeCount } = require('./support/load_outcomes');
 const { openFileChooser } = require('./support/pickers');
@@ -34,18 +34,6 @@ async function menuButtonCenter(page, screen, consoleMessages, label) {
   expect(match, `menu button not visible: ${label}`).toBeTruthy();
   expect(match[2]).toBe('1');
   return { x: screen.x + Number(match[3]), y: screen.y + Number(match[4]) };
-}
-
-async function messageBox(page, screen, consoleMessages) {
-  const lines = await probeLines(
-    page, consoleMessages, () => window.pjWasmReportMessageBoxProbe(), 'PJ_WASM_MESSAGE_BOX_DONE');
-  const done = lines.find(message => message.includes('PJ_WASM_MESSAGE_BOX_DONE'))
-    .match(/present=(\d) title=(.*) count=(\d+)/);
-  const buttons = new Map(lines
-    .map(message => message.match(/PJ_WASM_MESSAGE_BOX_BUTTON label=(.+) center=(-?\d+),(-?\d+)/))
-    .filter(Boolean)
-    .map(entry => [entry[1], { x: screen.x + Number(entry[2]), y: screen.y + Number(entry[3]) }]));
-  return { present: done[1] === '1', title: done[2], buttons };
 }
 
 async function loadCsv(page, screen, consoleMessages, name) {
@@ -202,5 +190,27 @@ test('Preferences opens from the File menu without the Plugins page and closes o
     return lines.find(message => message.includes('PJ_WASM_PREFERENCES')).match(/visible=(\d)/)[1];
   }, { timeout: 10000 }).toBe('0');
 
+  expect(errors).toEqual([]);
+});
+
+test('a notice opened over a dialog that code closes first stays above the window and closes with a click', async ({ page }) => {
+  test.setTimeout(60000);
+  const errors = [];
+  const consoleMessages = [];
+  page.on('pageerror', error => errors.push(String(error)));
+  page.on('console', message => consoleMessages.push(message.text()));
+  await page.goto(process.env.PJ_WASM_URL || 'http://127.0.0.1:6931/plotjuggler4.html');
+  await waitForQtApp(page, consoleMessages);
+  const screen = await page.locator('#screen').boundingBox();
+  expect(screen).not.toBeNull();
+
+  await probeLines(
+    page, consoleMessages, () => window.pjWasmOpenNoticeOverClosingModalProbe(), 'PJ_WASM_NOTICE_OVER_CLOSING_MODAL_OPENED');
+  await page.waitForTimeout(500);
+  expect(await warningDialog(page, consoleMessages)).toContain('title=Left open');
+  // A click on the main window beside the notice (the empty dataset list) raises the main window.
+  await page.mouse.click(screen.x + 100, screen.y + 400);
+  await page.waitForTimeout(250);
+  await closeWarningsByClick(page, screen, consoleMessages, 1);
   expect(errors).toEqual([]);
 });

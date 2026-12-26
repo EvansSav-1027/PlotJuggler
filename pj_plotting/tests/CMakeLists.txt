@@ -5,6 +5,7 @@ find_package(Qt6 REQUIRED COMPONENTS Test)
 pj_add_test_runner(pj_plotting_core_tests
     MAIN core
     SOURCES
+        curve_stats_test.cpp
         datastore_curve_adapter_test.cpp
         state_series_adapter_test.cpp
         filtered_curve_adapter_test.cpp
@@ -16,6 +17,7 @@ pj_add_test_runner(pj_plotting_widget_tests
     MAIN gui
     SOURCES
         plot_sample_reducer_test.cpp
+        plot_rhi_geometry_test.cpp
         # GUI test: the controller drives a real StateTransitionsView (QApplication).
         state_transitions_controller_test.cpp
         # GUI test: dock-widget persistence + drop seeding (QApplication).
@@ -27,6 +29,9 @@ pj_add_test_runner(pj_plotting_widget_tests
         plot_docker_palette_test.cpp
         tabbed_widget_tab_test.cpp
         plot_widget_replace_curve_test.cpp
+        plot_stats_panel_test.cpp
+        plot_widget_stats_menu_test.cpp
+        plot_stats_window_test.cpp
         plot_widget_curve_colors_test.cpp
         plot_scale_draw_test.cpp
         plot_widget_default_style_test.cpp
@@ -40,11 +45,15 @@ pj_add_test_runner(pj_plotting_widget_tests
         legend_text_diagnostics_test.cpp
         plot_widget_legend_toggle_test.cpp
         plot_widget_curve_visibility_test.cpp
+        plot_widget_curve_titles_test.cpp
         plot_widget_range_offset_test.cpp
         plot_widget_max_zoom_offset_test.cpp
         plot_widget_flat_curve_range_test.cpp
+        plot_widget_y_limits_test.cpp
         plot_curve_nonfinite_test.cpp
+        plot_curve_far_sample_test.cpp
         plot_widget_first_rows_fit_test.cpp
+        plot_widget_pending_intents_test.cpp
         plot_magnifier_clamp_test.cpp
         plot_state_transaction_test.cpp
         widget_state_options_test.cpp
@@ -59,6 +68,8 @@ pj_add_test_runner(pj_plotting_widget_tests
         Qt6::Test
 )
 set_target_properties(pj_plotting_widget_tests PROPERTIES AUTOMOC ON)
+# plot_rhi_geometry_test reaches the canvas's private geometry builder.
+target_include_directories(pj_plotting_widget_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../widget/src)
 
 # PlotRhiCanvas against Qwt's own rendering, on every QRhi backend of the
 # platform plus OpenGL at device-pixel ratio 2 (RHI_BACKENDS, see

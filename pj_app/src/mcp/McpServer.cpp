@@ -31,6 +31,7 @@
 #include "MainWindow.h"
 #include "PluginPlotTabsController.h"
 #include "PresetController.h"
+#include "RuntimeAudit.h"
 #include "mcp/McpSkills.h"
 #include "pj_base/sdk/plugin_data_api.hpp"
 #include "pj_base/sdk/service_registry.hpp"
@@ -87,10 +88,12 @@ QByteArray randomToken() {
 }
 
 /// The agent tool context over a toolbox session's services (the views a toolbox plugin gets), plus windowed reads of
-/// `engine`, the session's data: the SDK's read_series_arrow has no time window.
-agent_tools::ToolContext contextFrom(PJ_service_registry_t registry, const DataEngine& engine) {
+/// the session's data (the SDK's read_series_arrow has no time window) and its derived settled state.
+agent_tools::ToolContext contextFrom(PJ_service_registry_t registry, SessionManager& manager) {
+  const DataEngine& engine = manager.dataEngine();
   const sdk::ServiceRegistry services(registry);
   agent_tools::ToolContext context;
+  context.derived_settled = [&manager]() { return manager.derivedSettled(); };
   context.read_window = [&engine](
                             sdk::FieldHandle field, std::int64_t first,
                             std::int64_t last) -> Expected<sdk::MaterializedSeriesView> {
@@ -432,6 +435,13 @@ void McpServer::handleRelayed(
 void McpServer::dispatch(
     Caller caller, const QByteArray& body, const QString& header_client,
     std::function<void(int status, QByteArray body)> respond) {
+  // Every reply, on either transport, goes through here: the runtime audits run on the state it reports.
+  if (audit::enabled()) {
+    respond = [this, inner = std::move(respond)](int status, QByteArray response) {
+      window_.auditInvariants(QStringLiteral("mcp reply"));
+      inner(status, std::move(response));
+    };
+  }
   const auto send = [respond](const json& response) {
     respond(200, QByteArray::fromStdString(mcp::dumpJson(response)));
   };
@@ -634,7 +644,7 @@ std::optional<agent_tools::ToolContext> McpServer::agentContext(const QString& o
       return std::nullopt;
     }
   }
-  return contextFrom(MainWindow::toolboxSessionServices(*session), window_.appSession().sessionManager().dataEngine());
+  return contextFrom(MainWindow::toolboxSessionServices(*session), window_.appSession().sessionManager());
 }
 
 std::string McpServer::loadedSummary(const Caller& caller, std::size_t budget) {
@@ -758,7 +768,7 @@ std::optional<agent_tools::ToolContext> McpServer::contextFor(const Caller& call
   if (isPublic(caller)) {
     context = agentContext(owner);
   } else if (const auto token = plugin_tokens_.constFind(caller.token); token != plugin_tokens_.cend()) {
-    context = contextFrom(token->services, window_.appSession().sessionManager().dataEngine());
+    context = contextFrom(token->services, window_.appSession().sessionManager());
     owner = token->owner;
   }
   if (context) {

@@ -1,7 +1,8 @@
 # Layouts, files and undo
 
-Labels as the app shows them; `objectName`s in backticks. The menu bar (File, Toolbox, Help) sits in the window's title
-bar.
+Labels as the app shows them; `objectName`s in backticks. The menu bar (File, Toolbox, Help) sits in the top bar below
+the system window frame by default on desktop (or integrated into the custom title bar when Appearance → "Frameless
+window (needs restart):" is enabled, and in the browser).
 
 ## Open data files
 
@@ -28,10 +29,13 @@ Right-click a dataset's top row in the Datasets panel:
 | "Reload" (one file-backed dataset) | re-reads the same file, keeps the workspace bound | `reload_file` |
 | "Replace" (one file-backed dataset) | "Replace Data" file dialog; loads another file into the same dataset | UI only |
 | "Refresh derived" | re-runs the dataset's marker rules (needed when Derived markers is Manual) | UI only |
+| "Clear data points" (active streaming datasets only) | empties accumulated samples, objects, TF and paused buffer immediately, keeping the stream connection, topics and plots | UI only |
 | "Remove" | asks "Are you sure you want to remove '...' and its data?", then about dependent derived series | `unload_file` |
 
-The Datasets options button (`buttonDatasetsMenu`) holds "Show Values" (a Value column with the value at the
-cursor), "Preserve Topic Name" and "Remove all Datasets", which asks nothing and clears everything, streams included.
+The Datasets options button (`buttonDatasetsMenu`) holds "Show Values" (a Value column with the value at the cursor),
+"Preserve Topic Name" and "Remove all Datasets", which asks "Are you sure you want to remove all datasets and their
+data?" and then clears everything, running streams and loads included. Plots and panels stay, empty, and don't fill
+again when the same data returns. UI only: `unload_file` removes one dataset as "Remove" does, the last one included.
 
 ## Save a layout
 
@@ -61,7 +65,9 @@ cursor), "Preserve Topic Name" and "Remove all Datasets", which asks nothing and
   object script shows "This layout shows one dataset at a time: ... cannot be copied for a second dataset." and
   allows one check.
 - **Missing data:** curves the loaded data lacks prompt "Missing curves" / "Missing layout data" with "Remove from
-  plots", "Continue without them" or "Cancel".
+  plots", "Continue without them" or "Cancel". The second also lists the derived series whose input is missing. A
+  curve of one of the layout's streams, or a derived series that reads a topic such a stream has not sent yet, is not
+  listed: it appears when the topic arrives.
 - **MCP:** `load_layout` with `xml` (the text), `path` (desktop) or `url` (http/https, the layout alone). It loads as
   `--layout` does: the layout's data files and streams load without the reload question, missing curves are kept,
   several fitting datasets give the first one, and the call returns these warnings instead of dialogs. Text and a
@@ -103,13 +109,20 @@ Settings apply on OK.
 |---|---|---|
 | Appearance | "Theme:" (light/dark) | `themeToggle` |
 | Appearance | "Float precision:" | `scrubberFloatPrecision` |
+| Appearance | "Frameless window (needs restart):" (desktop, non-macOS) | `customTitleBarToggle` |
+| Appearance | "Splashscreen:" (desktop) | `splashMode` |
+| Appearance | "System file dialog:" (Windows / macOS) | `systemFileDialogToggle` |
 | Appearance | "GPU canvas:" (desktop) | `openglToggle` |
 | Appearance | "Check for updates on startup:" (desktop) | `checkUpdatesToggle` |
+| Appearance | "Anonymous usage statistics" / "Anonymous feature usage" (desktop) | `telemetryToggle`, `usageStatsToggle` |
 | Appearance | "Let AI agents control PlotJuggler (MCP server):" (desktop) | `mcpServerToggle` |
+| Appearance | "Streaming memory for images and clouds (MiB):" | `scrubberStreamingMemoryMiB` |
 | Plotting | "Auto-zoom plots:" | `autoZoomToggle` |
 | Plotting | "Curves color sequence:" global / per plot | `curveColorMode` |
 | Plotting | "Derived markers:" Automatic / Manual, and "Reload rate:" | `derivedBatchMode`, `scrubberDerivedReloadHz` |
 | Plotting | "Clock time zone:" local / UTC | `clockTimeZone` |
+| Scene 3D | "Interpolate transforms between samples:" (desktop, default on) | `interpolateTransformsToggle` |
+| Scene 3D | "Folders searched for robot packages (package://):" (desktop) | `listAssetFolders`, `buttonAddAssetsFolder`, `buttonRemoveAssetFolder` |
 | Plugins | "Local folders with custom plugins:", "Marketplace registry URL:" | `listCustomPluginFolders`, `registryUrlMode` |
 | Recording | "Recordings folder:", "Write queue per source (MiB):" | `lineEditRecordingDir`, `scrubberRecordingQueueMiB` |
 | Recording | "Source cache folder:", "Source cache budget (GB):", "Capture downloads for offline restore:" | `lineEditSourceCacheDir`, `scrubberSourceCacheBudgetGB`, `sourceCacheCaptureToggle` |

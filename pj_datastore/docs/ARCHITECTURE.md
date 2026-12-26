@@ -60,7 +60,14 @@ rows in one chunk builder per topic and commits them with `DataWriter::commitRow
   to the topic's expansion limit; past it the extra elements are dropped and counted.
 - **A column keeps its first type.** The write host stores a value of another type when the conversion is exact;
   otherwise that field is null for the row, the rest of the row is written, and the field is reported once through the
-  ingest-warning handler. Registering an existing field with another type is an error.
+  ingest-warning handler. Registering an existing field with another type is an error. Under every writer, a chunk
+  builder (`TopicChunkBuilder::set`) stores a row value as its column's type: a value of another storage kind is
+  converted (a float column rounds, an integer or bool column takes the exact value or null; a string in a numeric
+  column and a number in a string column are null), since a value at another width would leave the column short of its
+  rows, and a narrow integer column (int8/16, uint8/16/32, stored widened) nulls a value beyond its own range. A value for a column index the
+  builder does not have is dropped. `DataWriter::appendColumns` refuses, writing nothing, a batch whose span is not its
+  column's kind (or names an unknown column, one twice, string offsets outside the bytes, or comes while a row is in
+  progress).
 - **Out-of-order timestamps are kept.** The rows of one commit are stable-sorted, so every chunk is ascending. Rows
   older than the last chunk's newest (a topic of several publishers) are merged into it in timestamp order, under a
   new id (`TopicChunk::replaced_id` keeps the first); readers rebuild and a derived node that read it replays ("Late
@@ -106,7 +113,8 @@ locks").
   wins. The values are copied out under the lock, so no chunk pointer escapes.
 - **Series.** `series(topic, column)` gives a `SeriesReader` over one numeric or bool column, as the samples that hold a
   value: null rows and chunks without the column are skipped. The time-based calls merge across overlapping chunks.
-  The index-based ones do not (see "Known gaps").
+  The index-based ones do not (see "Known gaps"). A whole-series copy reads `SeriesCursor::forEachRun`: the same
+  samples, by runs of one chunk decoded in bulk.
 - A topic's time range is computed over all its chunks, never read from the first and last chunk.
 - **Whole-series snapshots** (the toolbox `read_series_arrow`, its windowed variant and the value scan, which the
   exporters and the MCP tools use) first call `DataEngine::awaitCompleteSeries()`, so a derived series still being
@@ -118,8 +126,9 @@ The engine starts no threads. Its clients are the GUI thread (plots, catalog, de
 frees chunks) and the ingest worker threads (the plugin write hosts).
 
 - **One recursive mutex per engine, held for every access**, read or write, on any thread, through `lockEngine()`. The
-  raw `getTopicStorage()` and `typeRegistry()` do not lock: the caller holds the lock for as long as it uses what they
-  return. `TopicStorage` and `TypeRegistry` have no locks of their own.
+  raw `getTopicStorage()`, `typeRegistry()`, `getDataset()`, `getTimeDomain()`, and `commitRows()` do not lock: the
+  caller holds the lock for as long as it uses what they return (otherwise a concurrent insert can rehash
+  `tsl::robin_map` and dangle returned pointers). `TopicStorage` and `TypeRegistry` have no locks of their own.
 - **Cursors keep the lock.** `DataReader` moves the lock into the `RangeCursor` or `SeriesReader` it returns, because
   they read chunks lazily; a `SeriesCursor` relies on its parent's.
 - **Recursive**, so a thread may lock again: a held cursor that reads more, one mutator calling another, a write host's
@@ -145,13 +154,17 @@ frees chunks) and the ingest worker threads (the plugin write hosts).
 ## Streaming pause and resume
 
 While a stream is paused the GUI keeps showing the primary engine and store, and ingest continues into a staging
-`DataEngine` and `ObjectStore` owned by the streaming manager in `pj_app`. The write hosts switch between them with
-`setTarget()`.
+`DataEngine` and `ObjectStore` encapsulated in `PJ::PauseBuffer` (`pj_runtime`), owned by the streaming manager in
+`pj_app`. The write hosts switch between them with `setTarget()`.
 
 - **Ids stay in lockstep.** A write host given the other engine (`setSecondaryEngine()`) creates every topic and field
-  on both, with the same ids, so a plugin that cached a topic or field handle keeps writing to the right column after
-  a swap. Mirroring names the dataset by id, so the streaming manager creates the dataset on both engines with the
-  same id. Object topics are registered on both stores with the same id.
+  on both, with the same ids, so a plugin that cached a topic or field handle keeps writing to the right column after a
+  swap. The primary picks every topic id, a topic first seen while paused included: it also holds topics the staging
+  engine never saw (a loaded file's, a derived output's), so an id from the staging engine's own counter could name one
+  of those. A mirror that finds its id taken by another topic fails instead of writing to it. Mirroring names the
+  dataset by id, so the streaming manager creates the dataset on both engines with the same id. A parser binding
+  registers its object topic on both stores with the same id, and so does the source object write host given the
+  other store (`setSecondaryStore()`): it registers in the store it was built on, the primary, whatever the target.
 - **Resume** swaps the targets back first, so a push already in flight finishes on the staging side, then moves the
   staged data into the primary with `flushTo()`: zero-copy, topics matched by (dataset, name). Each `flushTo()`
   checks every topic before it moves anything, so a failure changes neither side. The paused tail's retention floor and
@@ -205,9 +218,11 @@ between.
   shared name fuse by shifted timestamp with fresh UIDs; source-only ones move under the anchor and keep their id.
   Sources end empty but registered. A field's metadata document follows its column into the union by field path, the
   anchor's first, then the first kept source's; a topic's document likewise.
-- **Merged payload stamps.** A merge moves each entry's store timestamp but never rewrites its payload, so it records
-  the delta in the entry's `payload_stamp_shift`. A consumer that reads timestamps embedded in a payload (the TF
-  buffer, the scene layers, the marker and script engines) adds it; a consumer of the store timestamp ignores it.
+- **Merged payload stamps.** A merge moves each entry's store timestamp without rewriting opaque payloads, recording
+  the delta in the entry's `payload_stamp_shift` (exception: `kLog` / `LogEntries` shifts timestamps directly, so
+  generic reads see `payload_stamp_shift = 0` and decompress/re-serialize under the topic's shared lock). A consumer
+  that reads timestamps embedded in a payload (the TF buffer, the scene layers, the marker and script engines) adds
+  it; a consumer of the store timestamp ignores it.
 - **Removal.** `removeDataset()` erases the dataset and its topics; ids are never reused. `retireTopic()` frees a
   topic's chunks and hides it but keeps the `TopicStorage`, so a cached reader sees an empty topic rather than freed
   memory. `clearTopicHistory()` frees the chunks and resets the floor, for a replay that writes the same timestamps
@@ -216,11 +231,13 @@ between.
 ## Derived series (IncrementalEngine)
 
 `IncrementalEngine` runs a graph of transforms over engine topics and writes their outputs as engine topics. A SISO
-node maps one single-column input to one output; a MIMO node maps N single-column inputs to M outputs and fires only
-where every input has a sample at exactly the same timestamp. Nodes run in topological order; a cycle is refused when
-the node is added. Each output column takes the kind its operator reports when the node is added (`outputKind(s)`),
-numbers or text (`kString`); a value of the other family is coerced (a string into a number column writes 0, a number
-into a text column leaves the cell empty).
+node maps one single-column input to one output; a MIMO node maps N single-column inputs to M outputs and fires by
+its operator's `JoinPolicy`: where every input has a sample at exactly the same timestamp (`kExact`, the default), or
+once per sample of its clock input with every other input at its newest sample at or before it (`kHold`). Nodes run
+in topological order; a cycle is refused when the node is added. Each output column takes the kind its operator
+reports when the node is added (`outputKind(s)`), numbers or text (`kString`); a value of the other family is coerced
+(a string into a number column writes 0, a number into a text column leaves the cell empty); a number takes the
+column's type as a row write does (exact or null in an integer column).
 
 - **Sequential contract.** A transform sees its input in ascending timestamp order, its state carries across chunks,
   and only `reset()` clears it. Anything that would break the order (late input, input lost to retention, a failed
@@ -237,6 +254,26 @@ into a text column leaves the cell empty).
   (`TopicChunk::replaced_id` at or below the node's watermark id) also does when it starts exactly at that timestamp:
   it holds rows the node fed, under an id the node has not seen. A MIMO node tracks the newest chunk id it consumed per
   input, and its rows, because a chunk sealed before another input's can be committed after it.
+- **Hold join.** A `kHold` node writes one row per sample of its clock input (`HoldJoin::clock_input`, input 0 by
+  default). It keeps the last sample it read from each other input by value, with the watermark, so a row can still read
+  a sample whose chunk retention has dropped. It writes no row until every other input has had a sample, nor one whose
+  held sample is older than `HoldJoin::max_age` before the row's time. A sample of any input at or before the watermark
+  is late input, as above: the replay starts from the retained input, so rows whose held sample was evicted are not
+  written again.
+- **Hold join on a live stream.** For an input in a dataset marked live (`setDatasetLive()`, which `pj_runtime` sets
+  while a stream runs), a row joins that input's newest sample at once, unless the input has a wait. A sample of it that
+  is late (newer than the sample the node holds for it, at or before the watermark) gives it one before the replay
+  (`learnLiveWait()`): twice the sample's delay behind the clock input's newest sample, at least 1 ns, and never lower
+  than before. From then a row waits until that input has a sample at or after it, or until the clock input's newest
+  sample is the wait past it. Waits are kept per input and outlive replays, and they are measured in the clock input's
+  time, not the wall clock. A first sample, or one at or before the held sample (a latched topic sent again), replays
+  without a wait, and a live input with no sample yet holds every row back. So a quiet input never stops the output, an
+  input whose samples arrive late replays the node once (again only when a delay exceeds twice the largest seen) and the
+  rows trail its newest sample by up to its wait, and the rows within the wait of the clock input's newest sample wait
+  for more of the clock input or the stream's end. Clearing the mark marks waiting nodes dirty so the next scheduling
+  pass writes the rows still waiting, and `releaseHeldRows()` writes them in the node's next run only, for a caller that
+  reads the output once. Rows that wait longer than the retention window are lost with their chunk, without a recorded
+  gap.
 - **Recompute is transactional.** The node's current output is set aside, not cleared, and the graph below it is
   replayed. A successful replay drops the old output; an error or an exception restores it, so a failed recompute never
   leaves an output emptier than before. A node whose replay failed is fully recomputed on its next run, because its
@@ -249,7 +286,10 @@ into a text column leaves the cell empty).
   with the newest chunk it consumed from that input. The node then replays what is retained and records the gap (a
   bounded recent list, `gaps()`); `pj_runtime` shows it in the transform's configuration.
 - **Time-sliced replay.** `materializeStep()` advances one node for about a given wall-time budget and commits what it
-  produced. A node left part-way is deferred: the scheduling passes skip it until a step finishes it or a remove,
+  produced. Its `StepLimits` count the budget from when the step holds the engine lock, read the clock every
+  `rows_per_clock_check` rows (1 for an operator whose call can block, a Python one), and can cap the rows fed instead
+  (the deterministic slice tests use). `hasPendingWork()` (dirty or deferred) and `dropPendingWork()` (forget the
+  work, replay from the start next time) let a caller keep its own queue of nodes to step. A node left part-way is deferred: the scheduling passes skip it until a step finishes it or a remove,
   replace, recompute or failure ends the replay. A SISO node over time-ordered input resumes mid-chunk and produces the
   same output as an uninterrupted replay; MIMO nodes and overlapping input finish in one step. Whole-series snapshot
   reads wait for an unfinished replay through the engine's complete-read barrier, which `pj_runtime` installs.
@@ -264,6 +304,10 @@ into a text column leaves the cell empty).
 topic, to be selected by time and never expanded into columns. It does not decode payloads or read topic metadata: the
 metadata JSON is kept verbatim. The one exception: registering a legacy `__markers__/<key>` name stamps the plot-marker
 metadata on it.
+
+Auto-assigned topic ids are never reused, `clear()` included: a holder of a dead id (a paused store's twin, a scene
+layer) finds nothing under it rather than a later topic. A secondary store that mirrors the primary registers with the
+primary's id (`registerTopic`'s requested id), which may name a dead id.
 
 **kLog series.** A topic whose metadata is canonical kLog (`isCanonicalLogMetadata`: `builtin_object_type` "kLog" and
 no wire `payload_encoding`) is stored as a `LogEntries` series instead of payloads: each log is decoded once at push
@@ -303,6 +347,9 @@ it missed evicted entries or that the dataset was replaced.
 | A time-window cursor's high-water mark | `maxUidAtOrBefore()`, not `latestAt()`'s UID |
 | "Did anything arrive behind what I evaluated?" | `oldestArrivalAfter()` |
 | "Did the topic change?" | `contentIdentity()`: `content` on any change; `rewrite` unless the change was an append or a front eviction (time-ordered caches rebuild); `removal` only when entries were removed, replaced, shifted or re-UIDed, not on any insert nor a front eviction (an arrival-order reader keeps its cursor; one that must drop evicted entries checks them with `indexOf()`) |
+
+**Memory budget.** `RetentionBudget` bounds one topic at each push. `trimToMemoryBudget()` bounds all topics of a set of
+datasets together, oldest entries first, and leaves every topic its newest entry; the streaming tick calls it.
 
 **Payloads.** An owned payload is a shared buffer charged to the topic's memory budget. A lazy payload is a closure the
 store runs on read, returning bytes plus an anchor that keeps them alive; the producer anchors on whatever already owns
@@ -383,6 +430,17 @@ the Luau and Python filter classes on it ([FILTER_CLASS.md](../../pj_scripting/d
   writes and a derived series have no `finish()`: their last chunk stays unencoded until another follows it.
 - A chunk dropped whole by retention does not say how many rows it held: the rows it gained after a node last read
   it are not reported as a gap.
+- A `kHold` node re-reads and sorts, on every run, the rows of every input past its last written row. While rows wait
+  for a live input (a wait it learned, or an input with no sample yet), the clock input's rows pile up there; while
+  the clock input is quiet (on change, or stopped), the other inputs' rows do. The cost of a run grows with those rows,
+  up to the retention window, and rows that wait past it are lost without a recorded gap.
+- A live hold join's waits only grow and have no cap: one sample delayed far more than the rest (a publisher that
+  stalled) makes the rows wait that much longer for that input while it is quiet, until the node is removed, and a
+  wait at or above the retention window loses the rows it holds back. A preview's `releaseHeldRows()` writes rows
+  that a sample within the input's usual delay then lands behind, so it replays once and gives the input a wait.
+- Hold moves a node's watermark to the end of its clock input, so an input committed behind it (a file loader that
+  flushes one topic ahead of another) replays the node on each such commit, where an exact join would wait at its last
+  joined timestamp. The rows are right; the replays cost time.
 - A kLog topic pushed lazily (a plugin's `push_lazy`) is refused: the store decodes logs at push, and a lazy entry has
   no bytes yet. The plugin gets the store's error.
 - A row begun and never finished (an exception between `beginRow()` and `finishRow()`) keeps its topic's uncommitted

@@ -19,12 +19,14 @@
 #include <utility>
 #include <vector>
 
+#include "BrowserFileStore.h"
 #include "DialogPresenter.h"
 #include "pj_base/data_source_protocol.h"
 #include "pj_base/dataset.hpp"
 #include "pj_base/span.hpp"
 #include "pj_datastore/engine.hpp"
 #include "pj_datastore/object_store.hpp"
+#include "pj_datastore/reader.hpp"
 #include "pj_datastore/topic_storage.hpp"
 #include "pj_plugins/host/data_source_handle.hpp"
 #include "pj_plugins/host/data_source_library.hpp"
@@ -33,8 +35,10 @@
 #include "pj_runtime/DataProcessorService.h"
 #include "pj_runtime/DataSourceRuntimeHost.h"
 #include "pj_runtime/ExtensionCatalogService.h"
+#include "pj_runtime/OnDemandService.h"
 #include "pj_runtime/QSettingsBackend.h"
 #include "pj_runtime/SessionManager.h"
+#include "pj_runtime/TfRunner.h"
 #include "pj_runtime/TopicDemandTracker.h"
 #include "pj_runtime/TsanAnnotations.h"
 #include "pj_runtime/UsageCounters.h"
@@ -49,12 +53,9 @@ Q_LOGGING_CATEGORY(lcStream, "pj.app.streamingmanager")
 // 20 Hz: perceived latency against per-poll host overhead (reasoning, not measured).
 constexpr int kPollPeriodMs = 50;
 
-// ObjectStore memory ceiling per object topic. Finite so the paused tail buffer stays bounded: at the cap, FIFO
-// retention drops the oldest entries.
-constexpr size_t kStreamingObjectMemoryBudget = 64U * 1024U * 1024U;
-
 constexpr const char* kPluginConfigKeyPrefix = "PluginConfig/";
 constexpr const char* kStreamingBufferKey = "MainWindow.streamingBufferValue";
+constexpr const char* kObjectMemoryKey = "Preferences::streaming_object_memory_mib";
 
 QString pluginConfigKey(const std::string& plugin_id) {
   return QString::fromLatin1(kPluginConfigKeyPrefix) + QString::fromStdString(plugin_id);
@@ -80,6 +81,8 @@ struct StreamingSourceManager::StreamingSession {
   /// once the source runs, so every later gate (per-topic pause, recordability) reads this copy.
   uint64_t capabilities = 0;
   std::unique_ptr<QThread> worker;
+  /// The host asked it to stop (requestStopDataset): its end drops its paused rows, as a joined stop does. GUI thread.
+  bool stop_requested = false;
 
   explicit StreamingSession(DataSourceHandle&& h) : handle(std::move(h)) {}
 };
@@ -98,12 +101,29 @@ StreamingSourceManager::StreamingSourceManager(
       catalog_(catalog),
       topic_demand_tracker_(topic_demand_tracker),
       dialog_parent_(dialog_parent),
-      secondary_object_store_(std::make_unique<ObjectStore>()),
-      secondary_data_engine_(std::make_unique<DataEngine>()) {
+      browser_file_store_(std::make_shared<BrowserFileStore>()),
+      object_memory_budget_(static_cast<size_t>(loadObjectMemoryMiB()) << 20),
+      pause_buffer_(session) {
   retention_seconds_ = QSettings().value(kStreamingBufferKey, retention_seconds_).toInt();
   connect(
       &topic_demand_tracker_, &TopicDemandTracker::activeTopicsChanged, this,
       &StreamingSourceManager::onActiveTopicsChanged);
+  // Whoever erases from the primary, its paused twin goes at once, so the audit after a trash or a removal finds none.
+  connect(&session_manager_, &SessionManager::datasetRemoved, this, [this](DatasetId) { dropOrphanedPausedData(); });
+  connect(&session_manager_, &SessionManager::objectTopicsEvicted, this, [this] { dropOrphanedPausedData(); });
+}
+
+void StreamingSourceManager::dropOrphanedPausedData() {
+  std::vector<DatasetId> in_use;
+  for (const auto& [dataset_id, _sess] : sessions_) {
+    in_use.push_back(dataset_id);
+  }
+  for (const auto& start : pending_starts_) {
+    if (start->session != nullptr) {
+      in_use.push_back(start->session->dataset_id);
+    }
+  }
+  pause_buffer_.dropOrphans(in_use);
 }
 
 StreamingSourceManager::~StreamingSourceManager() {
@@ -126,12 +146,37 @@ bool StreamingSourceManager::hasActiveSession() const {
   return !sessions_.empty();
 }
 
+bool StreamingSourceManager::isDatasetStreaming(DatasetId dataset_id) const {
+  return sessions_.contains(dataset_id);
+}
+
+QList<DatasetId> StreamingSourceManager::activeStreamingDatasets() const {
+  QList<DatasetId> ids;
+  ids.reserve(static_cast<qsizetype>(sessions_.size()));
+  for (const auto& [dataset_id, _sess] : sessions_) {
+    ids.push_back(dataset_id);
+  }
+  std::sort(ids.begin(), ids.end());
+  return ids;
+}
+
+bool StreamingSourceManager::clearDatasetData(DatasetId dataset_id) {
+  if (!sessions_.contains(dataset_id)) {
+    return false;
+  }
+  // Empty the paused tail too (keeping mirrored dataset and topic registrations in lockstep), so resuming a stream
+  // cleared while paused does not replay pre-clear buffered samples back into the views.
+  pause_buffer_.clearDatasetData(dataset_id);
+  session_manager_.clearDatasetData(dataset_id);
+  return true;
+}
+
 DataEngine& StreamingSourceManager::secondaryEngineForTests() {
-  return *secondary_data_engine_;
+  return pause_buffer_.dataEngine();
 }
 
 ObjectStore& StreamingSourceManager::secondaryStoreForTests() {
-  return *secondary_object_store_;
+  return pause_buffer_.objectStore();
 }
 
 bool StreamingSourceManager::stopDatasetAndWait(DatasetId dataset_id, const QString& reason) {
@@ -171,6 +216,7 @@ bool StreamingSourceManager::stopDatasetAndWait(DatasetId dataset_id, const QStr
   catalog_.setPerTopicPauseCapable(dataset_id, false);
   topic_demand_tracker_.clearDataset(dataset_id);
   catalog_.clearAdvertisedTopics(dataset_id);
+  onIngestTick(dataset_id);  // the worker's final flush: see onWorkerFinished
   emit streamStopped(dataset_id, stopped_reason);
   return true;
 }
@@ -183,6 +229,7 @@ bool StreamingSourceManager::requestStopDataset(DatasetId dataset_id, const QStr
   // Flag-only: a requested stop is orderly, not a failure, so it records no reason (`reason` belongs
   // to the log). Whoever does not join the worker hears of the end through onWorkerFinished.
   qCInfo(lcStream) << "stopping stream" << dataset_id << ":" << reason;
+  it->second->stop_requested = true;
   it->second->runtime_host->requestStop();
   return true;
 }
@@ -265,14 +312,7 @@ void StreamingSourceManager::onStartRequested(const QString& plugin_id) {
 }
 
 void StreamingSourceManager::applyWriteTargetsForCurrentPauseState(DataSourceRuntimeHost& host) {
-  if (paused_) {
-    // The primary, which the views read, stays frozen because nothing writes to it.
-    host.setObjectStoreTarget(secondary_object_store_.get());
-    host.setDataEngineTarget(secondary_data_engine_.get());
-  } else {
-    host.setObjectStoreTarget(&session_manager_.objectStore());
-    host.setDataEngineTarget(&session_manager_.dataEngine());
-  }
+  pause_buffer_.applyWriteTargets(host, paused_);
 }
 
 void StreamingSourceManager::onPauseToggled(bool paused) {
@@ -283,54 +323,71 @@ void StreamingSourceManager::onPauseToggled(bool paused) {
     }
     return;
   }
-  // Resume. Swap targets BEFORE flushing so any push already in flight finishes on the secondary and the next one
+  // Resume. Swap targets BEFORE flushing so any push already in flight finishes in the buffer and the next one
   // goes to the primary; otherwise the flush races new arrivals. A push that reaches the primary before
   // the flush is fine: the paused rows still land.
   for (auto& [_id, sess] : sessions_) {
     applyWriteTargetsForCurrentPauseState(*sess->runtime_host);
   }
-  flushSecondaryIntoPrimary();
-  flushSecondaryDataEngineIntoPrimary();
+  // The flush hands the TF back too, before the announcements below, so the 3D docks' live tick finds the merged tree.
+  const PauseFlushResult flushed = pause_buffer_.flushInto();
+  // Every dataset the flush merged into is caught up, including one whose stream ended during the pause: it left its
+  // paused rows but no session.
+  struct Merged {
+    DatasetId dataset_id;
+    bool ended;  ///< its stream ended during the pause
+  };
+  std::vector<Merged> merged;
+  for (const auto& [dataset_id, _sess] : sessions_) {
+    merged.push_back({.dataset_id = dataset_id, .ended = false});
+  }
+  for (const DatasetId dataset_id : flushed.datasets) {
+    if (!sessions_.contains(dataset_id)) {
+      merged.push_back({.dataset_id = dataset_id, .ended = true});
+    }
+  }
   // Catch the eager filters up on the merged tail BEFORE re-trimming, so a stateful node (an integral) consumes the
   // interval about to be evicted.
-  for (const auto& [streaming_dataset_id, _catchup_sess] : sessions_) {
-    const auto filter_inputs = session_manager_.createReader().listTopics(streaming_dataset_id);
+  for (const Merged& dataset : merged) {
+    const auto filter_inputs = session_manager_.createReader().listTopics(dataset.dataset_id);
+    // Only a running stream is live: an ended one marked live again would hold its join rows back for good.
+    if (!dataset.ended) {
+      (void)session_manager_.dataProcessorService().setDatasetLive(dataset.dataset_id, /*live=*/true);
+    }
     (void)session_manager_.dataProcessorService().advanceOnCommit(filter_inputs);
     // A marker rule whose inputs changed only during the pause would keep drawing
     // pre-pause data: mark it stale, and the batch engine's brake re-runs it.
-    session_manager_.recomputeMarkersForChanged(filter_inputs, streaming_dataset_id);
+    session_manager_.recomputeMarkersForChanged(filter_inputs, dataset.dataset_id);
   }
   // DataEngine::flushTo does not trim (ObjectStore::flushTo does). Scoped to each streaming dataset, so a co-loaded
   // file keeps its history.
   {
     const auto window_ns = static_cast<int64_t>(retention_seconds_) * 1'000'000'000LL;
-    for (const auto& [streaming_dataset_id, _sess] : sessions_) {
-      session_manager_.dataEngine().enforceRetention(window_ns, streaming_dataset_id);
+    for (const Merged& dataset : merged) {
+      session_manager_.dataEngine().enforceRetention(window_ns, dataset.dataset_id);
     }
   }
-  // A live ingest, so follow-live consumers (plot auto-fit, Scene2D latest frame) land on the merged live edge.
-  for (const auto& [dataset_id, _] : sessions_) {
-    const auto topic_ids = session_manager_.createReader().listTopics(dataset_id);
-    session_manager_.notifyIngest(QVector<TopicId>(topic_ids.begin(), topic_ids.end()), /*live=*/true, dataset_id);
+  trimObjectsToBudget(flushed.datasets);
+  // A live ingest, as a running stream's tick: follow-live consumers (plot auto-fit, Scene2D latest frame, the 3D
+  // view's TF drain, on-demand recipes and series) land on the merged live edge. A stream that ended during the pause
+  // then ends again: its end ran before these rows reached the primary, and an on-demand series computes its tail only
+  // at an end.
+  for (const Merged& dataset : merged) {
+    const auto topic_ids = session_manager_.createReader().listTopics(dataset.dataset_id);
+    session_manager_.notifyIngest(
+        QVector<TopicId>(topic_ids.begin(), topic_ids.end()), /*live=*/true, dataset.dataset_id);
+    if (dataset.ended) {
+      session_manager_.notifyStreamEnded(dataset.dataset_id);
+    }
+  }
+  if (!flushed.error.isEmpty()) {
+    qCWarning(lcStream) << "the resume merged only part of the paused data:" << flushed.error;
+    emit pausedRowsNotMerged(flushed.error);
   }
 }
 
-void StreamingSourceManager::flushSecondaryDataEngineIntoPrimary() {
-  // Moves chunk deques, copies no buffer. Topics match by dataset id and name (the ids are mirrored at session
-  // creation); the secondary keeps its topics registered, so the next pause does not re-mirror. Fails as a whole
-  // when one source topic has no destination.
-  if (auto result = secondary_data_engine_->flushTo(session_manager_.dataEngine()); !result) {
-    qCWarning(lcStream) << "flushSecondaryDataEngineIntoPrimary failed:" << QString::fromStdString(result.error());
-  }
-}
-
-void StreamingSourceManager::flushSecondaryIntoPrimary() {
-  // Moves each entry (a shared payload or a fetch closure), so no payload bytes are copied and no lazy fetcher runs.
-  // Topics match by descriptor (DataSourceRuntimeHost::cbEnsureParserBinding registers them on both stores) and stay
-  // registered on the secondary.
-  if (auto result = secondary_object_store_->flushTo(session_manager_.objectStore()); !result) {
-    qCWarning(lcStream) << "flushSecondaryIntoPrimary failed:" << QString::fromStdString(result.error());
-  }
+QStringList StreamingSourceManager::pauseBufferViolations() const {
+  return pause_buffer_.violations();
 }
 
 std::unique_ptr<StreamingSourceManager::StreamingSession> StreamingSourceManager::createSession(
@@ -346,20 +403,13 @@ std::unique_ptr<StreamingSourceManager::StreamingSession> StreamingSourceManager
   DataEngine& engine = session_manager_.dataEngine();
   const QString display_name = u"[stream] %1"_s.arg(label);
 
-  // One TimeDomain per stream, so each shifts independently on the Source Timeline. The secondary must hold the
-  // same id, forced explicitly: the engines' counters drift whenever the primary gets a domain the secondary does
-  // not (a file load between streams).
+  // One TimeDomain per stream, so each shifts independently on the Source Timeline.
   auto td_or = engine.createTimeDomain(display_name.toStdString());
   if (!td_or.has_value()) {
     error = tr("Could not create the time domain.");
     return nullptr;
   }
   const TimeDomainId td_id = *td_or;
-  auto mirrored_td = secondary_data_engine_->createTimeDomain(display_name.toStdString(), td_id);
-  if (!mirrored_td.has_value() || *mirrored_td != td_id) {
-    error = tr("secondary time domain lockstep failed.");
-    return nullptr;
-  }
 
   auto dataset_or =
       engine.createDataset(DatasetDescriptor{.source_name = display_name.toStdString(), .time_domain_id = td_id});
@@ -370,13 +420,10 @@ std::unique_ptr<StreamingSourceManager::StreamingSession> StreamingSourceManager
   const DatasetId dataset_id = static_cast<DatasetId>(*dataset_or);
   const PJ_data_source_handle_t source_handle{static_cast<uint32_t>(dataset_id)};
 
-  // Same id on the secondary, forced for the same reason as the time domain; DataSourceRuntimeHost mirrors the
-  // topics under it (cbEnsureParserBinding).
-  auto mirrored_dataset = secondary_data_engine_->createDataset(
-      DatasetDescriptor{.source_name = display_name.toStdString(), .time_domain_id = td_id}, dataset_id);
-  if (!mirrored_dataset.has_value()) {
-    error = tr("secondary createDataset failed: %1").arg(QString::fromStdString(mirrored_dataset.error()));
-    discardDataset(dataset_id);
+  // DataSourceRuntimeHost mirrors the topics under it (cbEnsureParserBinding).
+  if (auto mirrored = pause_buffer_.mirrorDataset(dataset_id); !mirrored.has_value()) {
+    error = QString::fromStdString(mirrored.error());
+    removeDatasetStorage(session_manager_, catalog_, dataset_id);
     return nullptr;
   }
 
@@ -394,7 +441,7 @@ std::unique_ptr<StreamingSourceManager::StreamingSession> StreamingSourceManager
       [this](ObjectTopicId id, std::unique_ptr<MessageParserHandle> parser) {
         session_manager_.registerObjectTopicParser(id, std::move(parser));
       },
-      secondary_object_store_.get(), secondary_data_engine_.get(), std::move(library_keepalive),
+      &pause_buffer_.objectStore(), &pause_buffer_.dataEngine(), std::move(library_keepalive),
       session_manager_.ingestTapsShared());
   // No file to re-read: a lazy policy would re-invoke each message's fetcher on every pull, so object bytes stay
   // resident.
@@ -423,26 +470,14 @@ std::unique_ptr<StreamingSourceManager::StreamingSession> StreamingSourceManager
   if (auto status = session->runtime_host->bind(session->handle, QSettingsBackend::forPlugin(source.id)); !status) {
     error = tr("Plugin '%1': %2").arg(source_name, QString::fromStdString(status.error()));
     session.reset();
-    discardDataset(dataset_id);
+    removeDatasetStorage(session_manager_, catalog_, dataset_id);
     return nullptr;
   }
   return session;
 }
 
 void StreamingSourceManager::removeSecondaryDataset(DatasetId dataset_id) {
-  for (const ObjectTopicId topic_id : secondary_object_store_->listTopics(dataset_id)) {
-    secondary_object_store_->removeTopic(topic_id);
-  }
-  secondary_data_engine_->removeDataset(dataset_id);
-}
-
-void StreamingSourceManager::discardDataset(DatasetId dataset_id) {
-  removeSecondaryDataset(dataset_id);
-  session_manager_.evictDatasetObjects(dataset_id);
-  catalog_.removeDataset(dataset_id, /*tombstone=*/false);
-  if (session_manager_.removeDataset(dataset_id)) {
-    catalog_.rebuildIfChanged();
-  }
+  pause_buffer_.removeDataset(dataset_id);
 }
 
 void StreamingSourceManager::startSession(
@@ -550,6 +585,10 @@ void StreamingSourceManager::configureAndLaunch(
         }
       }
       if (configured) {
+        if (dlg.payload.has_value()) {
+          const std::vector<std::shared_ptr<void>>& picked = dlg.payload->selected_files;
+          dialog_files_.insert(dialog_files_.end(), picked.begin(), picked.end());
+        }
         QSettings().setValue(config_key, QString::fromStdString(chosen));
         pending->session->config_template = QString::fromStdString(chosen);
         launched = launchSession(std::move(pending->session), error);
@@ -557,7 +596,7 @@ void StreamingSourceManager::configureAndLaunch(
     }
     if (!launched) {
       pending->session.reset();
-      discardDataset(dataset_id);
+      removeDatasetStorage(session_manager_, catalog_, dataset_id);
       if (!error.isEmpty()) {
         emit streamError(dataset_id, error);
       }
@@ -575,6 +614,7 @@ void StreamingSourceManager::configureAndLaunch(
           .catalog = extensions_,
           .parent = dialog_parent_,
           .initial_parser_config = initial_parser_config,
+          .browser_file_store = browser_file_store_,
           .section_band_metrics =
               chrome_metrics_provider_ ? std::optional<ChromeMetrics>(chrome_metrics_provider_()) : std::nullopt,
           .title_prefix = dialog_title_prefix,
@@ -615,11 +655,11 @@ DatasetId StreamingSourceManager::startFromLayout(
     error = tr("Plugin '%1' refused the saved configuration: %2")
                 .arg(QString::fromStdString(plugin->name), QString::fromStdString(status.error()));
     session.reset();
-    discardDataset(dataset_id);
+    removeDatasetStorage(session_manager_, catalog_, dataset_id);
     return 0;
   }
   if (!launchSession(std::move(session), error)) {
-    discardDataset(dataset_id);
+    removeDatasetStorage(session_manager_, catalog_, dataset_id);
     return 0;
   }
   return dataset_id;
@@ -768,34 +808,66 @@ void StreamingSourceManager::workerLoop(StreamingSession& session) {
   tsan::release(sess);
 }
 
+int StreamingSourceManager::loadObjectMemoryMiB() {
+  bool is_number = false;
+  const int stored = QSettings().value(kObjectMemoryKey, kDefaultObjectMemoryMiB).toInt(&is_number);
+  return is_number ? std::clamp(stored, kMinObjectMemoryMiB, kMaxObjectMemoryMiB) : kDefaultObjectMemoryMiB;
+}
+
+void StreamingSourceManager::saveObjectMemoryMiB(int mib) {
+  QSettings().setValue(kObjectMemoryKey, mib);
+}
+
 void StreamingSourceManager::ingestTickForTests(DatasetId dataset_id) {
   onIngestTick(dataset_id);
+}
+
+void StreamingSourceManager::trimObjectsToBudget(std::vector<DatasetId> datasets) {
+  for (const auto& [dataset_id, _sess] : sessions_) {
+    if (std::ranges::find(datasets, dataset_id) == datasets.end()) {
+      datasets.push_back(dataset_id);
+    }
+  }
+  ObjectStore& written = paused_ ? pause_buffer_.objectStore() : session_manager_.objectStore();
+  written.trimToMemoryBudget(datasets, object_memory_budget_);
 }
 
 void StreamingSourceManager::onIngestTick(DatasetId dataset_id) {
   const auto window_ns = static_cast<int64_t>(retention_seconds_) * 1'000'000'000LL;
   // Every tick, because the plugin creates object topics mid-stream and a one-time budget would miss them;
-  // idempotent and cheap.
-  if (const auto session_it = sessions_.find(dataset_id); session_it != sessions_.end()) {
-    session_it->second->runtime_host->setObjectRetentionBudget(window_ns, kStreamingObjectMemoryBudget);
+  // idempotent and cheap. The per-topic cap is the whole shared budget: it bounds a topic at each push while the GUI
+  // thread, which runs the shared trim below, is busy.
+  const auto session_it = sessions_.find(dataset_id);
+  if (session_it != sessions_.end()) {
+    session_it->second->runtime_host->setObjectRetentionBudget(window_ns, object_memory_budget_);
   }
+  // Scripted TF topics keep their whole timeline; on a stream that is the window, within the shared budget. Recipe
+  // result rings bound themselves.
+  session_manager_.onDemandService().transforms().setRetention(
+      dataset_id, RetentionBudget{.time_window_ns = window_ns, .max_memory_bytes = object_memory_budget_});
   const auto topic_ids = session_manager_.createReader().listTopics(dataset_id);
   // Eager filters run BEFORE the trim: a stateful node must consume every sample before it ages out of the window.
   // On the GUI thread, serialized with the Filter Editor's apply/update. Every topic of the dataset, not only the
   // poll's: rows also arrive from a toolbox committing straight to the engine and from the terminal flush after the
   // last tick, and a node with nothing new is cheap (docs/derived_objects/ARCHITECTURE.md "Streaming"). While
-  // paused the writes land in the secondary engine (no IncrementalEngine); the resume catches up.
+  // paused the writes land in the pause buffer (no IncrementalEngine); the resume catches up.
   if (!paused_) {
+    // Live first: a hold join then treats this stream's inputs as live from its first tick. Not for a tick queued
+    // before the stream stopped: marked live again, its hold joins could hold rows for samples that never come.
+    if (session_it != sessions_.end()) {
+      (void)session_manager_.dataProcessorService().setDatasetLive(dataset_id, /*live=*/true);
+    }
     (void)session_manager_.dataProcessorService().advanceOnCommit(topic_ids);
   }
 
   // Trim only the engine being written (the secondary while paused): the frozen primary keeps its snapshot for
   // scrub-back. Scoped to this dataset, so a co-loaded file keeps its full history.
   if (paused_) {
-    secondary_data_engine_->enforceRetention(window_ns, dataset_id);
+    pause_buffer_.enforceRetention(window_ns, dataset_id);
   } else {
     session_manager_.dataEngine().enforceRetention(window_ns, dataset_id);
   }
+  trimObjectsToBudget({dataset_id});
 
   // The live-data marker hook (the write host bypasses SessionManager::commitChunks): marks stale the marker
   // generators whose inputs moved; its per-topic stamp (newest timestamp, row count, retention floor, series
@@ -823,11 +895,21 @@ void StreamingSourceManager::onWorkerFinished(DatasetId dataset_id) {
   // stays in the log. Read after the join, once every writer of it has stopped.
   const QString reason = QString::fromStdString(sess->runtime_host->stopFailure());
 
+  const bool stop_requested = sess->stop_requested;
   rememberSkippedLazy(*sess);
   sessions_.erase(it);
+  // A stopped stream's paused rows go with it on every stop path; only a stream that ended by itself leaves them for
+  // the resume to merge.
+  if (stop_requested) {
+    removeSecondaryDataset(dataset_id);
+  }
   catalog_.setPerTopicPauseCapable(dataset_id, false);  // before clearDataset: see stopDatasetAndWait
   topic_demand_tracker_.clearDataset(dataset_id);
   catalog_.clearAdvertisedTopics(dataset_id);
+  // The worker's final flush (the rows of a poll that failed, those the plugin wrote in its stop()) came after its
+  // last tick. Announced once the session is gone, so nothing the announcement triggers reaches the stopped plugin,
+  // and before streamStopped, whose notifyStreamEnded lets a hold join release what it held after these rows.
+  onIngestTick(dataset_id);
   emit streamStopped(dataset_id, reason);
 }
 

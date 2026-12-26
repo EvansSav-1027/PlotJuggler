@@ -1,6 +1,6 @@
 # pj_app architecture
 
-How the executable shell is put together. `../CLAUDE.md` holds the invariants; this document covers what spans
+How the executable shell is put together. `../AGENTS.md` holds the invariants; this document covers what spans
 several classes. The wiring is read best from `src/MainWindow.cpp` and `src/main.cpp`; per-class contracts are in
 the headers. The derived-data design the shell wires up is
 [`../../docs/derived_objects/ARCHITECTURE.md`](../../docs/derived_objects/ARCHITECTURE.md); the sections below cover
@@ -46,6 +46,30 @@ that held it if it is still shown, else to the main window; `PlotDocker::xmlLoad
 hide, which a duplicated tab reaches outside any restore.
 An object dock's context menu offers Open/Close Settings; `settingsPanelToggleRequested`
 travels through `PlotDocker` to `MainWindow`, which binds the settings page to that dock and toggles the right panel.
+The right panel is a stack with one page class per widget kind: `PlotConfigPanel` (a plot), `StateTransitionsConfigPanel`
+(a strip), `Scene2DConfigPanel`, `Scene3DConfigPanel` and the Custom Widget page. `MainWindow::onDockFocused` binds each
+page to the focused dock of its kind, or to nothing, and shows that page; the plot page also binds the first plot of a tab
+added, and a plot added while it holds none, even while another page shows; the dock owns the state and the page turns
+gestures into dock calls. The plot, strip and Custom Widget pages also take `chromeMetricsChanged`.
+
+The Scene2D and Scene3D pages read what they list from the bound dock instead of applying each change notice: when the
+page is shown, and once per event-loop turn after any dock layer signal, the page builds a key of what it would show
+(each layer's id, name, visibility, warning and status in draw order), compares it with the last one and applies only
+the difference. `CustomWidgetConfigPanel` follows the same reconcile pattern for its open series chooser (diffing
+catalog keys and labels on `showEvent` and catalog signals), while `inputsChanged` / `bindingsChanged` coalesce into
+one event-loop `rebuildInputs()` pass. A signal is a wake-up only, so a path that changes the dock without its
+own signal (a restore that moves a layer to its saved position after `layerAdded`) is corrected at the next wake-up or
+show. An idle page does no work: there is no timer. The user's edit survives a reconcile: a kept row keeps its widget
+unless the order changes (`LayerListView::setOrder` rebuilds the row widgets), the selection stays, the Settings
+widget is rebuilt only when the layer it is for changes, and the chooser keeps its filter and highlighted series.
+Two notices stay synchronous because of lifetime. `layerRemoved` releases what the page holds of the removed layer
+while the dock still holds it: its Settings widget (hidden and detached at once, deleted later) and, on 3D, its robot
+row, which listens to the layer. An in-place restore (`xmlLoadState`, which MCP `set_widget_state` reaches) removes
+every layer and re-adds the same topics under the same ids in one call, so the next reconcile sees the same rows and
+selection; it rebuilds the selected layer's Settings and the robot rows from the new layers. The dock's `destroyed`
+empties the page. `~Scene3DDockWidget` emits `layerRemoved` for each layer first; a 2D dock's layers die in
+`~SceneDockWidget` without one, so on 2D `forgetDock` runs after the layers are gone. That is safe only because the 2D
+layer config widgets connect to their layer with the layer as context.
 
 ## Window frame
 
@@ -96,7 +120,8 @@ cancelled explicit file skips the layout and settles it false, so `--exit-after-
 restore is deferred through a window-owned timer so it never runs during teardown. `--exit-after-layout` exit codes are
 a contract for harnesses (`LayoutExitWatch`, which hears only the settle of the first load started after it is built: the startup load,
 unless another load starts while the startup data files are still loading): 0 applied, 1 load
-failed, cancelled or superseded by another load, 2 timed out, 64 usage error. With
+failed, cancelled or superseded by another load, 2 timed out, 64 usage error. A successful restore is reported once the
+derived series settled too (`SessionManager::derivedSettled`), so the run ends with its filters current. With
 `--screenshot` too, whichever quit fires first wins, and only `--exit-after-layout`'s code says whether the layout
 applied. Tests: `MainWindowStartupTest`.
 
@@ -112,8 +137,9 @@ one `DatasetId` per entry). `FileLoader` does not depend on `MainWindow` (`setFi
 suites compile it standalone.
 
 **Several files at once.** Files picked together, dropped together or listed on the command line (two or more, with
-someone at the display) ask one question before any loads (`BatchLoadDialog`) when a loader with a configuration
-dialog would get two or more of them (`FileLoader::batchRepeatsADialog`, by each file's first-match loader): how the
+someone at the display) ask one question before any loads (`BatchLoadDialog`) when a file type has several loaders
+(see "Several loaders for one file type") or a loader with a configuration dialog would get two or more of them
+(`FileLoader::batchRepeatsADialog`, by each type's chosen or preselected loader): how the
 loaders' configuration dialogs behave for the batch, remembered across sessions (`BatchDialogMode`). *Show all* shows every file's dialog; *show
 first* shows it for the first file of each loader, and the others load with the settings accepted there; *skip* loads
 every file with its loader's last-used settings. Both reuse modes read the config the loader saves after an accepted
@@ -130,6 +156,19 @@ parameter of that layout's load and answer its dataset question ("One layout ove
 it after the load; when the layout cannot be copied and several were checked, it still asks, to say why only one
 shows. The browser picker stages one file per pick, so it never
 forms a batch. Tests: `BatchLoadTest`.
+
+**Several loaders for one file type.** When more than one installed loader claims a file's extension, an interactive
+load (one with a dialog parent, a policy other than `kNever`, and hints that name no installed plugin) asks which one
+reads the file (`LoaderChoiceDialog`, injected with `setLoaderChooser`), before the loader's own dialog; Cancel cancels
+the load. The dialog is application-modal and shown without a nested event loop (the coroutine awaits it), so shutdown
+closes it like a plugin dialog. The last pick per extension is saved in `QSettings` and preselected next time; "don't
+ask again in this session" pins it in memory (`FileLoader::session_loaders_`, never persisted) and the load stops
+asking. Several files picked or dropped together ask once, in the batch question (`BatchLoadDialog` lists the loaders
+of each ambiguous extension above the dialog-mode choice, which then counts repeats per chosen loader); the batch
+carries the picks (`LoadBatch::loaders`) and the extensions whose choice was cancelled (`LoadBatch::declined`). Hints
+that name an installed plugin (layout replay, reload) use it. Loads without a dialog parent (layout import, agents) or
+with `kNever` take the preselected loader and report it as a `loader-chosen` warning. Tests:
+`FileLoaderTest.LoaderChooser*`, `FileLoaderTest.LoadFilesAsksTheLoaderOnceInTheBatchQuestion`.
 
 **Object ingest policy.** `FileLoader::applyDefaultIngestPolicies` loads object topics as
 `kLazyObjectsEagerScalars` by default: each payload is read once at ingest for its scalar fields (so header-bearing
@@ -164,12 +203,16 @@ layout's data file that yields nothing fails the layout restore, as any load fai
 - `data-source-message`: the plugin's warnings and errors (source = plugin display name, message prefixed with the
   file or entry name), capped per load at `DataSourceRuntimeHost::kMaxForwardedMessages`; the next one yields a
   single `data-source-message-limit` warning and the rest stay in the log.
+- `loader-chosen` (warning, source "File Loader"): a load that could not ask which of several loaders reads a file
+  names the one it used.
 - A missing layout data file is reported before `FileLoader` runs, as `Layout`/`data-source-missing`.
 - Streaming sources are not wired to the sink.
 
 ### Reload button
 
-`MainWindow::reloadSource` disables the left panel's Reload button until its request resolves.
+`MainWindow::reloadSource` disables the left panel's Reload button (`buttonReloadData`, hidden in `LeftPanel`;
+user-facing reload lives in the dataset context menu via `CurveListPanel::reloadDatasetRequested`) until its request
+resolves.
 `FileLoader::loadFinished`, the one terminal every accepted request reaches (including the exits `fileLoadFailed`
 stays silent on: a rejected config dialog, a queued cancel, shutdown), brings it back through
 `refreshReloadEnabled()`, which follows whether a source is recorded (`lastLoadedSource()`; `onFileLoaded` records it
@@ -188,7 +231,10 @@ checks. Tests and tooling wire through it, so they exercise the app's connection
 decoration. The row key is the ingest id (`IngestToken::id`), so a click on a row resolves to its ingest by lookup.
 The controller owns the row label (the dataset's name once resolvable, then kept, so a discard that deletes the
 dataset cannot rename the row mid-flight), the completion linger, the error flash, immediate retirement on cancel,
-and ghost rows for loads whose catalog entries vanished. `FileLoader` and `HeadlessDescriptorProviderSession` produce
+and ghost rows for loads whose catalog entries vanished. A load that completes while the filters still catch up with
+its rows (`SessionManager::derivedSettled` false) keeps an indeterminate bar with no stop buttons until
+`derivedSettledChanged(true)`, then lingers as completed; the row has no caption saying so, since a progress caption
+is only ever a percentage (`CurveTreeView`). `FileLoader` and `HeadlessDescriptorProviderSession` produce
 tokens on the same channel.
 
 **Keep or discard.** The row carries the choice (X keeps what arrived, the bin discards it), so the shell calls
@@ -209,12 +255,63 @@ prompt while `FileLoader` is busy; otherwise it routes by the strip's displayed 
 `cancelActiveImportJob()` (that job ends cancelled, the batch continues), interactive toolbox imports take
 `stopAllToolboxImports()`.
 
+## Removing datasets
+
+`MainWindow::removeDatasetData` erases one dataset, for the "Remove" prompt and MCP `unload_file` (through
+`removeDatasets`) and for a preset or layout-import rollback. It discards the dataset's Log panel topics and scene
+restores and stops a stream still writing into it, then erases the storage with `removeDatasetStorage` (`pj_runtime`'s `CatalogModel.h`),
+the one single-dataset erase `FileLoader` (a load's cleanup) and `StreamingSourceManager` (a start that never launched)
+call too; its paused rows go with the erase (see "Streaming sources"). A removal
+keeps each plot's curve drops and the derived entries a layout kept, even when it removes the last dataset: they wait
+for a later file or stream.
+
+A file load still writing into a removed dataset ends as its row's bin ends it, a discard: `FileLoader` answers
+`SessionManager::datasetRemoved` for the load in flight, or the fan-out entry in flight, so its writes into the erased
+dataset are no load failure and no `data-source-load-failed` reaches the user. A fan-out entry that finished before its
+dataset went is left out of what the load commits and reports. Every removal goes through
+`SessionManager::removeDataset`; "Remove all" clears generators, objects, transforms and catalog up front, then loops
+over `dataEngine().listDatasets()` removing each dataset from the catalog and calling `SessionManager::removeDataset`.
+
+After `removeDatasets` and after trashing some curves, `AppSession::reseedPlaybackAfterRemoval` applies the playhead
+policy: playback pauses and re-seeds, unless a stream is followed, which keeps playing on a range scoped to its tip. The
+policy is the table in `pj_runtime/tests/playhead_policy_test.cpp`.
+
+`MainWindow::removeAllDatasets` erases every dataset, for "Remove all Datasets" and for trash covering every curve
+(every curve selected, or none), once the user confirms the question `onRemoveAllDatasetsRequested` asks. It is a
+restart: nothing that waited for the removed data survives it, because it would bind when the same file is loaded or the
+same stream starts again, where a fresh start binds nothing. Before it erases anything it ends every load in flight, in
+the order `closeEvent` does: a progressive layout restore settles false and its import batch shuts down
+(`supersedeActiveRestore`), in the browser the layout replay in flight (a preset's or picked files') ends as cancelled
+(`cancelBrowserReplay`, before `discardAll`, whose terminals it then reads as its own cancel and rolls back quietly),
+`FileLoader::discardAll` discards the file load (a reload rolls back first, so the wipe takes
+its prior data too), cancels every queued file and fan-out entry and joins the worker, and every toolbox import is told
+to stop. Ending them first is what keeps a rollback or a queued load from adding data to the emptied session. It stops
+every stream and clears what waits for data: the binder's curve drops, then each dock's own through `IDataWidget::discardAllDataReferences`, which `DockWidget` forwards
+to its plot or object widget. That drops a plot's retained curve drops and its hidden marker scopes for files not
+loaded, a scene's pending restores, every Log panel topic, every Custom Widget wire (a resolved one too, since a wire
+whose data goes turns pending) and the series a State Transitions strip waits for; a widget family that keeps another
+such reference drops it there. Every dataset's paused rows, the derived entries a layout kept and the undo history go
+too, and the Pause button is released; the layout stays. Each dataset leaves the catalog again right before its erase,
+as in `removeDatasetData`: an erase that retires topics (an on-demand recipe's) rebuilds the catalog, which then lists
+the datasets still to be erased.
+
+Removing data clears the undo history, since a state that plots it could not be restored. An agent's series (the output
+of a history-exempt transform or on-demand node, which an undo never recreates) counts as data here once a history state
+plots it: when one is gone, whoever removed it (MCP `remove_script_series`, a Custom Topics delete, its plugin),
+`MainWindow::forgetRemovedExemptOutputs` clears the history if an undo or redo state names its topic, and leaves it
+alone otherwise. It runs queued after the catalog's `itemsRemoved`, so every widget has pruned the series before a reset
+captures the new base state.
+
 ## Streaming sources
 
-`StreamingSourceManager` owns the live sessions (one `DatasetId` each) and the secondary tail buffers used while
-paused. Those buffers can hold rows of a stream that already ended (they merge at resume), and a merge moves nothing
-for a topic with no destination: whoever erases a dataset also drops its secondary copy
-(`StreamingSourceManager::removeSecondaryDataset`).
+`StreamingSourceManager` owns the live sessions (one `DatasetId` each), the pause flag and the `PauseBuffer` the
+sessions write into while paused (pj_runtime ARCHITECTURE "Streaming pause buffer"). The buffer can hold rows of a
+stream that already ended (they merge at resume). It drops what the primary no longer has before each resume and each
+stream start, and the manager drops the paused twin of whatever the primary loses as it goes
+(`SessionManager::datasetRemoved`, `objectTopicsEvicted`: a removal, "Remove all", a trash), sparing the datasets of
+live sessions, so an eraser owes the buffer nothing and the audit after it finds no orphan. A merge erases no dataset:
+`MainWindow`'s `AppSession::datasetsMerged` handler stops a stream still running into a consumed dataset and drops each
+consumed dataset's paused rows (`StreamingSourceManager::removeSecondaryDataset`).
 
 **Followed stream.** While streaming, the timeline follows one stream's live edge (`MainWindow` scopes it with
 `AppSession::setActiveStreamingDataset`). Each launch hands live-follow to the stream just launched. When the followed
@@ -222,6 +319,12 @@ stream stops, the last-launched stream still running that already has data takes
 order, since an interactive start creates its dataset when its dialog opens. With no such stream, live-follow ends:
 playback runs to the end of the range and pauses, because following a stream with no data would hold the cursor
 still while it reads as playing.
+
+Once the followed stream has data, the timeline's range is that stream's only, playing or paused
+(`AppSession::recomputeRange`): a file loaded next to a stream does not stretch it, and a paused scrub stays inside the
+stream's data. While the followed stream plays (`AppSession::followsLiveStream`), the timeline's scrubbing is locked
+and a plugin's or an MCP agent's `pj.playback.v1` seek is refused with an error naming the stream
+(`PlaybackEngine::externalSeekRefusal`): the playhead stays on the newest sample, so a seek would land and be undone.
 
 An interactive start (`startSession`) never waits for the source's dialog: a browser cannot run a nested event loop,
 and one path on every platform lets desktop tests cover what the browser runs. The start is pending while its dialog
@@ -231,6 +334,12 @@ so every start that does not launch (cancel, a plugin contract violation, a refu
 `start()`) destroys the session and then discards the dataset, as `startFromLayout` does; an abandoned dataset would
 count in the catalog's duplicate-label ordinals and suffix the next start's name. `streamError` is emitted only after
 the dataset is gone (a cancel reports nothing), so its consumer cannot rely on that dataset existing.
+
+**Files picked in the dialog.** In the browser a stream's dialog stages its picks (a dictionary or schema file) in
+the manager's own `BrowserFileStore`, as `FileLoader` does for file sources. A staged file lives while a lease on it
+does, and the manager keeps the lease of every pick an accepted dialog returned for its own lifetime, never replacing
+one: the remembered configuration may name any earlier pick (one picker can fill an entry per interface), and a start
+without the dialog (a layout, an agent's `start_stream`) reuses that configuration with no picks of its own.
 
 **Source and buffer selection.** The manager keeps no copy of the selected source: Start carries the combo's text
 (`LeftPanel::streamingStartRequested`), so whatever set the combo (a user, a repopulation, a layout), Start starts
@@ -248,16 +357,32 @@ buffer smaller than the user's default would never apply. `MainWindow::restoreLe
 runs at `commitRestoredLayout`, so a progressive restore that aborts changes neither the streams nor the panel.
 Streams the layout starts itself run with the previous window until that commit.
 
-**Pause and resume.** While paused, each session writes to the secondary engine and object store. Resume swaps the
-write targets back first (a push already in flight finishes on the secondary, the next lands on the primary; flushing
-first would race new arrivals), then moves the secondary chunks and entries into the primary without copying,
-catches the eager processors and marker rules up on the merged tail, then re-trims each streaming dataset (the
-engine flush does not trim) and announces a live ingest so follow-live views land on the merged edge.
+**Pause and resume.** While paused, each session writes to the pause buffer's engine and object store. Resume swaps the
+write targets back first (a push already in flight finishes in the buffer, the next lands on the primary; flushing first
+would race new arrivals), then `PauseBuffer::flushInto` moves the buffer's chunks and entries into the primary without
+copying. TF follows the same pause through `TransformService` (`pauseDataset`, then `resumePausedDatasets` after the
+move; pj_scene3D ARCHITECTURE "Streaming and TF ingest"). The pause also pauses playback that follows live, so the timeline scrubs the
+frozen window instead of holding the cursor at its tip; the resume plays again if playback was following live when the
+pause began, or a stream started during the pause, and a stream still runs (`MainWindow`, after the manager's slot, so
+it lands on the merged live edge). A store that refuses the move reaches the user as a
+`pause-merge-failed` error diagnostic (`StreamingSourceManager::pausedRowsNotMerged`). Every dataset
+the move merged into is caught up: the eager processors and marker rules on the merged tail, then a re-trim (the engine
+flush does not trim), then a live ingest announcement, so follow-live consumers (plot auto-fit, the Scene2D latest
+frame, the 3D view's TF drain, on-demand recipes and series) land on the merged edge. That includes a stream that ended
+during the pause: it left its rows in the buffer and no session, so the catch-up covers every live session plus each
+dataset the flush reports merged that has none. Its announcement is the last live tick it never got, and its end is replayed after it, because its first end
+came before these rows and an on-demand series computes its tail only at an end. With no stream left running,
+`MainWindow` widens the timeline over a live ingest as over a file's. A stream stopped during the pause leaves nothing
+for the resume: the joined stop (`stop_stream`, a removal, a merge) and the requested one (`requestStopDataset`, an
+agent's `job_kill`) both drop its paused rows.
 
 `StreamingSourceManager::onIngestTick` is the GUI half of each poll cycle (`ingestTickForTests` drives it): eager
 processors advance over every topic of the dataset (skipped while paused), then retention trims the engine being
 written, then the marker recompute and the ingest announcement run. A stateful processor must consume every sample
-before retention evicts it, or its output skips rows. See the derived-objects architecture, "Streaming".
+before retention evicts it, or its output skips rows. See the derived-objects architecture, "Streaming". It runs once
+more when a stream ends while the app runs (on its own, on a poll error or on a stop), after the session is gone and
+before `streamStopped`: the worker's final flush, the rows of a poll that failed and those the plugin writes in
+`stop()`, comes after its last tick.
 
 `TopicDemandController` is thin glue from displayed widgets to `TopicDemandTracker`; `PendingDisplayBinder` stages a
 curve or scene layer until its topic materializes. `PendingDisplayBinder::collect` records each plot's saved curve
@@ -359,15 +484,70 @@ point (`commitRestoredLayout`) makes them `kept_derived_`; `layoutFileBytes` wri
 kept and saved. Identity is never guessed from the file: one filter or rule bound to two runs, one of them not loaded,
 keeps the other binding. Each copy loses its session dataset ids; a qualifier only an id named (a stream bound at load)
 gets back its `pj-stream://` identity. Under `kPrompt` the prompt asked instead: its Continue drops them, and its title
-and button name the layout's data, not curves, once a derived object is listed.
+and button name the layout's data, not curves, once a derived object is listed. An entry that reads a topic a running
+stream has not sent yet is the exception: a stream's topics arrive after the layout applied, so that is not missing
+data. `kPrompt` leaves it out of the prompt and stages it as kept, as `bindStreamQualifiers` makes a stream's curve a
+pending intent. Once the stream has sent the topic, the retry reports an entry that still cannot be restored (below);
+a later load lists it like any other.
 
 A kept entry is retired for good when a live recipe stands for it: same kind and name (a filter by its output, the
 other kinds by owner and id) and, for a filter or a generator, the same dataset (path, else source name). That check
 runs on every catalog addition and marker change (`retireReplacedKeptDerived`), so creating and deleting the recipe
-before a save does not bring the old entry back. A kept transform or on-demand recipe whose output a live one now writes
-is not saved: the next load would refuse it. Only layout files carry kept entries: an undo snapshot or a `kExact`
+before a save does not bring the old entry back. A kept transform or on-demand recipe whose output topic a live one now
+writes is not saved: the next load would refuse it (an on-demand topic is `<owner>/<id>/<output>`, so a shared bare
+output name is no clash). A kept entry is written among the live ones where a save of it live
+would put it (`DerivedObjects::orderEntries`), so save, load and save writes the same order whichever entries
+restored. Only layout files carry kept entries: an undo snapshot or a `kExact`
 rollback target would fail on the same missing input. The next layout load replaces them; removing every dataset, or
 trashing the last catalog row, drops them.
+
+**A kept entry is restored when its input arrives.** A stream's first message or a file loaded later adds catalog items;
+while any entry is kept, that schedules one retry per event-loop turn (`retryKeptDerived`). The retry restores the live
+recipes plus the kept entries through `DerivedObjects::restore` under `kReplace`, so the live ones, unchanged, stay as
+they are, and binds the entries' `pj-stream://` qualifiers to the running streams first, as the load did. What installs
+leaves the kept set, and the retry reports it in one "Layout" info diagnostic that counts the entries; what still cannot
+be restored stays kept without a second warning. The exception is an entry a `kPrompt` load left out of its prompt
+(`kept_derived_unasked_`): the load's warning named only a topic that had not arrived, and the prompt never listed it.
+Once each stream topic it reads has arrived (`waitsForStreamTopic` against the catalog now), the retry reports its
+restore warnings and drops it, as the prompt's Continue would have, which also releases its topic demand. While one of
+its streams does not run (stopped, or never started) it stays kept, unreported (`namesStoppedStream`): a stop shows
+nothing missing, the stream started again under the same id (reopening the layout) may still send the topic, and an
+unattended load keeps the entry the same way. A stream started under another id, such as from the toolbar, does not
+bind it, so the entry waits until the layout is opened again. A curve that plots a restored entry's output then binds
+as a pending curve does. Not mid-restore: an addition that lands while a layout
+load applies (its prompt open, its files still loading) retries nothing, so every end of a load (`layoutRestoreSettled`)
+schedules the retry too.
+
+A stream that subscribes per topic sends only what something demands, and the curve of a kept entry's output names the
+output, not the input. So while an entry is kept, the stream topics it reads are `TopicDemandTracker` references
+(`syncKeptDerivedDemand`, wherever `kept_derived_` changes); they are released when the entry is restored or dropped.
+
+A restored entry is not an edit: like the data that arrived with it, no undo removes it. The retry appends it to every
+undo and redo state (`addToHistoryStates`) and folds it into the current one, so undoing an edit made before the input
+arrived keeps it. What it appends is the live recipe as a `SnapshotScope::kHistory` capture writes it, in a capture's
+order, not the kept entry: every history state is then one a capture could have produced, and an undo into one finds the transform
+unchanged (`unchangedTransformKeys` compares its bound dataset and column) instead of rebuilding it. A history-exempt
+entry is in no history state and is left out.
+
+**A layout load's lifecycle.** Every layout load that reports `layoutRestoreSettled` (`loadLayoutFromPath`,
+`loadLayoutDocument`, the startup batch's layout; not the browser's byte-level loads) is one `MainWindow::LayoutRestoreSession` (`LayoutRestoreSession.h`), from `startLayoutLoad` (the id
+`nextLayoutLoad` announced) to its `settle()`, the only emitter of `layoutRestoreSettled`; a second settle is refused,
+so a load is reported at most once whatever ends it. Its states: preparing (read, ask, start the sources; the
+synchronous leg applies and settles here), waiting for data (the progressive leg: applied, curves bind as topics
+arrive, its restore waiters pending), draining (every waiter cleared: timeline offsets, processors, the missing-curve
+question, the commit), settled. A progressive load's session is `progressive_restore_` while it is in flight, which is
+what "a restore in flight" means to undo, history and `layoutLoadInFlight`; it holds what the drain needs (policy,
+document, rollback workspace, stream tracks, stashed timeline sources, waiters). Ending it (supersede, a cancelled
+batch, an abort) resets `progressive_restore_` before any dialog and settles afterwards, so neither a dialog nor a
+settle handler sees the old restore in flight. A second load supersedes the one in flight only at its own commit
+point (`supersedeActiveRestore`: the reload branch, or the synchronous apply); cancelled earlier, it leaves the first
+draining. A progressive restore begun while another is in flight (one a nested event loop began after this load's
+commit point) ends that one the same way, with `layout-superseded`. A drain whose missing-curve question a load
+superseded stops when the question returns, whatever the answer: the pending curves, scene restores, rollback target
+and import batch are then the new load's. Closing the window drops the session unsettled, except under a drain's missing-curve question: that drain then settles it false. The import batch and the `kRetainAndDiagnose` retention
+channel (`pending_items_added_conn_`) stay `MainWindow` members: the ingest strip reaches the batch, and the channel
+outlives the load. Tests: `LayoutRestoreSessionTest` (the table), `main_window_layout_settle_test` (one settle per
+path).
 
 **Restore order.** `applyWorkspace` parses once and restores: preflight (read-only, before anything mutates) ->
 per-source display offsets -> processors -> rebind every curve to a catalog key. Offsets come before processors so a
@@ -484,8 +664,9 @@ so a provider plugin sees the same host in both.
 A host-cache hit loads as a standard MCAP, whatever plugin the layout recorded. A cache entry another instance is still
 publishing fails that source (`layout-import-cache-contended`, no retry) rather than starting a second download. The
 `prefer_reuse` and fan-out load paths emit no `loadCommitting`, so a hit loaded that way keeps a path-only identity (no
-source record). A headless import's presentation (TF bridging, playback focus, Custom Topics) comes from `MainWindow`'s
-batch-scoped observers (`installLayoutBatchObservers`); the progressive-restore drain settles the rest.
+source record). A headless import's TF reaches its buffers through the row publication (`pj_runtime` ARCHITECTURE
+"Producer contract") and the write-surface drain; its presentation (playback focus, Custom Topics) comes from
+`MainWindow`'s batch-scoped observers (`installLayoutBatchObservers`); the progressive-restore drain settles the rest.
 
 The feature spans three repositories; its reference is `docs/layout-import-architecture.md` in the `pj-mcap-server`
 repository (component map, runtime flows, invariants I-1 to I-16). Several of those invariants are host-side
@@ -617,10 +798,12 @@ calls back through `Hooks`.
   chooser listing only the keys `CustomWidgetDockWidget::canBind` accepts ("Choose series" replaces slot 0, "Add
   series" on a `multiple` input appends at `WidgetBindings::kNewSlot`), then a settings form built from
   `settingsDeclarations()`. A change edits one key of `settingsJson()` (which holds every declared key with its
-  manifest default) and calls `applySettings()` with the whole object; number edits are debounced. The form is built
-  on bind only, so a dock signal never destroys a control in use; `inputsChanged` / `bindingsChanged` rebuild the
-  inputs once, from the event loop, however many arrive together. A missing widget shows its reason and its stored
-  wires, read-only.
+  manifest default) and calls `applySettings()` with the whole object; number edits are debounced. The settings form is
+  built on bind and updated in place (`syncSettingValues()`) on `inputsChanged` when the declared setting keys still
+  match; if the schema changed (e.g. missing-to-bound transition), `inputsChanged` rebuilds it. `bindingsChanged`
+  refreshes inputs only and never touches settings controls; both coalesce to one event-loop pass. The open chooser
+  follows the catalog (see "Playback and panel access"). A missing widget shows its reason and its stored wires,
+  read-only.
 
 Flow: the placeholder's Custom Widget button → `showPicker(dock)` keeps the empty dock in a `QPointer` and pops the
 menu up under the button; a pick → `createCustomWidgetDock` and the new panel's config page. A dock closed or filled
@@ -652,8 +835,9 @@ it, so a log topic dropped on an empty area opens a Log panel (the drop factory 
 (`TopicDemandController::handleLogDockPlaceholderDrop`) while `PendingDisplayBinder::addPendingLogTopic` holds its
 demand; a restored layout's unresolved topics are collected the same way. Deleting a topic or a dataset from the
 Datasets panel calls `discardTopic` / `discardDataset` first, next to the scene docks' `discardPendingRestoresFor*`,
-so the panel drops it instead of waiting for it. `applyTimeLabelFormat` reaches every panel
-through `forEachLogPanel`. The curve list badges a log row with the Log glyph (`objectTypeBadgeIcon`).
+and "Remove all Datasets" calls `discardAllDataReferences`, so the panel drops them instead of waiting for them.
+`applyTimeLabelFormat` reaches every panel through `forEachLogPanel`. The curve list badges a log row with the Log
+glyph (`objectTypeBadgeIcon`).
 
 ## Browser (WebAssembly) boundary
 
@@ -675,8 +859,10 @@ Small picks (layouts, robot files) still take Qt's `getOpenFileContent` bytes.
 - **Fingerprint.** `content_sha256` is plain SHA-256 (layouts and presets compare it), and WebCrypto cannot hash
   incrementally, so a hasher Worker runs an incremental JS SHA-256. A normal open
   (`FileLoader::loadFromBrowserPicker`) hashes in the background (`Fingerprint::kInBackground`) and "Save Layout with
-  Sources" refuses to save while it runs; layout replay reselection and `DialogPresenter` picks wait for it
-  (`kBeforeSelection`), because they compare it. A dialog pick is recorded in `FileLoader`
+  Sources" refuses to save while it runs; layout replay reselection and the `DialogPresenter` picks a caller records
+  (`on_browser_file_staged`) wait for it (`kBeforeSelection`), because they compare it. A stream dialog records
+  nothing, so its picks skip the hash, and a pick unreadable since it was chosen shows up as the plugin's own read
+  error instead of at the pick. A file-source dialog pick is recorded in `FileLoader`
   (`rememberBrowserUpload`, by backing path), which is how the save names and fingerprints the side files a plugin
   configuration holds (`layout_xml::logicalBrowserSideFiles`; format in
   [`../../docs/WASM_DEPLOYMENT.md`](../../docs/WASM_DEPLOYMENT.md), "Browser-local state").
@@ -779,7 +965,83 @@ to back almost every run: run a changed suite once that way. Two suites keep the
 layout-import e2e suite steps through one dialog several times (`driveWhenModal`), and a toolbox fold case closes
 whatever dialog a failure would raise, so the case reports instead of hanging.
 
-Suites with their own executable and ctest entry, and why:
+Runtime audits (`RuntimeAudit.h`) check invariants inside the running app, so every GUI test and every QA script also
+tests them. Every test main that can build a window (`cmake/test_mains/pj_test_audit.h`) sets `PJ_AUDIT=1` and fails the
+running test on a `pj.audit` line; `pjqa.py` sets it too and fails `run` and `regress` on one in `app.log`. Each owner
+states its invariant: `StreamingSourceManager::pauseBufferViolations` (`PauseBuffer::violations`: every paused topic
+holding rows has its twin in the main store, or the next resume drops its rows), `CatalogModel::consistencyViolations` (no dataset the tree lists is
+gone or relabelled in the datastore) and `MainWindow::historyRestoreDifferences` (an undo or redo restores the history
+state). `MainWindow::auditInvariants` runs the first two at teardown, after "Remove all", at a stream's end, at pause
+and resume, and before every MCP reply; `restoreHistoryState` runs the third before `hydrateCurrentUndoState` replaces
+the tip with the live capture. The undo comparison allows what a restore changes by design. `audit::historyComparable`
+(one unit test per allowance) allows the selected tab (not undo state), a derived entry whose live twin is
+history-exempt, a pending curve whose data has since arrived, the `<range>` a plot saved without (its view was
+degenerate) and the camera a bare `<scene3d>` left out; `historyRestoreDifferences` allows tracks of datasets loaded or
+removed since and the Source Timeline's zoom and scroll over other data. A new invariant goes into its owner and one of
+those points.
+
+`OperationDriverTest` (`tests/operation_driver_test.cpp`) runs seeded random sequences against a shown, offscreen
+window. An agent's operations go through the MCP tools on loopback, with the token from the discovery file as a real
+bridge uses it; the user's go through the window: Undo, Redo, the Pause button, "Remove all Datasets", Save and Load
+Layout, a plot edit (`set_widget_state`, one undo step), a Transform Editor apply (no toolbox plugin: the driver calls
+the transform service and records the step as the toolbox host does), a Custom Topics delete and the curve tree's Merge
+of two datasets (`DatasetMergeActions`, answered "Merge"); a restart saves the layout with its sources, removes
+everything and opens it as `-l` does. The agent also reloads a file (`reload_file`). Data comes from the mock file
+source and the mock stream, both plugins, and two in-process sources (`tests/support/loader_probe_sources.h`): the
+reload probe takes its rows from its configuration, so opening it again is a reload with new rows, and opening it with a
+source that fails once started is a reload that rolls back; the fan-out probe's load returns its job at once
+(`open_file` with `wait_s` 0) and writes one of its three rows after each of the next driver steps, and each step ends
+once its row is published (it waits out `FileLoader`'s flush interval before the release, so the release's progress
+update flushes); the step after its last row, or after an operation ended the load early, waits for the load to end. The
+rows go by steps, not by a clock, so every step sees the same rows and a replay on a slower machine draws the same
+sequence. An operation runs only where it applies (a reload needs a file's dataset, a merge two datasets that are not
+live streams), and one that does not is drawn again: "Remove all", a restart, save-load-save and undo-then-redo do not
+apply while a load is in flight, since the fan-out probe waits for the driver's next release, not for a stop, and a
+wipe that joins it would wait out the probe's timeout. After each step the audits run, the
+catalog equals a full rebuild of it, and once no step is pending the newest undo step is the workspace (not while a
+stream or a load in flight moves the views). Undo then redo restores the workspace (the redo's audit checks it); save,
+load and save, and a restart, give the same layout; "Remove all" leaves what a restart leaves (`restart_check.h`). The
+streams publish only the rows the driver releases: the mock stream's `budget_file` holds how many, `release_rows` raises
+it and waits until the rows are stored and, running, announced by an ingest tick, so a stream holds still between
+releases and its derived values are checked like a file's. The pause equivalence checks after each step that each
+stream's dataset holds exactly the released rows (the n-th valued n, 1 ms apart), those released since a pause in the
+paused buffer until the resume, and none of those once a stop while paused dropped them; the counts, the pause and the
+datasets removed are the driver's own record, so a dataset gone or a pause ended that the driver did not cause fails. The
+value oracle checks the derived values after each step: every eager filter's and every single-input transform's output
+equals the same recipe run once, afresh, over its input as stored (`DataProcessorService::makeRestoredProcessor`, the
+filter catalogue's `makeProcessorFromSource`), exactly, NaN equal to NaN, since both runs make the same float operations
+in the same order; every marker rule's published set equals a run of the same recipe in a scratch `BatchEngine` over the
+same catalog. It skips every dataset while a load is in flight (the run's end waits for it), which has stored rows not
+yet published; a
+rule still stale or failed, a rule over every dataset, and a rule of a merge's anchor until it runs again: a merge
+appends the consumed sets instead of running the rule (`BatchEngine::mergeMarkerTopics`). Apart from the released row
+counts, no check needs an expected value, so a new operation adds coverage without new assertions. Each seed ends with a line of what it ran: per
+operation, how often it ran and how often the app refused it or it changed nothing (an undo refused by design, a curve
+the plot already shows, a step where no operation applied), and how many comparisons the oracles made. A seed with more
+than `kMaxUnchangedShare` of its steps refused or unchanged fails: it spent its run on operations its generator should
+not have drawn. Twelve fixed seeds of 40 steps run in CI; `PJ_DRIVER_SEED` replays one seed and `PJ_DRIVER_STEPS`
+lengthens the run, which is worth doing after a change to undo, layouts or streaming. The nightly ASan lane
+(`.github/workflows/sanitizers.yml`) also runs seeds of 120 steps that change every run, through
+`scripts/ci/operation_driver_seeds.sh`: it runs the test binary under its own time budget (ctest's per-case timeout is
+too short for them under ASan), fails a seed whose run did not reach the driver's closing line, and names each failing
+seed with the variables that replay it. A known open defect the driver reaches is tagged where its check is: the
+generator avoids it, or the comparison takes its difference out. Each tag names its defect, and goes with the fix. Its
+questions are answered by named button through `ModalAnswerer`, and one no rule answers fails the step. It does not
+reach curves that bind in separate turns as their files arrive: the mock files load within one.
+
+`SavedStateFamiliesTest` (`tests/saved_state_families_test.cpp`) pins the saved state of every widget family (plot, 2D
+scene, 3D scene, Log panel, Custom Widget with the in-process plugin of `pj_custom_widgets`). Each case builds a layout
+as a user does: drops on empty docks (the Custom Widget through its picker and a wire), a split dragged off centre, a
+second tab; the saved file names each topic once per tab. It saves the layout without its sources and restarts with a
+fresh `MainWindow`, the same in-memory data and the layout loaded unattended, as `--layout` loads it. After each load
+every dock is bound again (nothing in the pending binder, no unresolved restore, no missing Custom Widget or pending
+wire, a curve in every plot): an unresolved restore is written back verbatim, so the bytes alone would not see it.
+Saved again in a shown window, the layout is the same bytes, splitter sizes included. A window never shown saves the
+layout it loaded, what it saves once shown, and what it saves once its second tab has been shown. Each case runs again
+over degenerate data: a topic with no rows, one sample, and a constant value for the scalar families. The never-shown
+comparisons take the splitter sizes out and skip a case where only they differ, naming the difference (Known gaps).
+
+Suites with their own executable and ctest entry (ctest name first, binary in parentheses when they differ), and why:
 
 - `rhi_dock_lifecycle_test`, `rhi_mixed_dock_test`: `QRhiWidget`s in ADS docks through float/redock, split, tab
   switch, sibling destruction, floating close and a DPR change, alone and mixed with the real plot, Scene3D and
@@ -787,22 +1049,42 @@ Suites with their own executable and ctest entry, and why:
   (`RHI_BACKENDS DPR2` in `cmake/PjTests.cmake`). Their setup mirrors `main()`'s `AA_DontCreateNativeWidgetSiblings`;
   see `../../pj_scene3D/docs/TECHNICAL_NOTES.md` "ADS and window-system quirks". The mixed suite's widgets come from
   `tests/mixed_layout_fixture.h`, which `benchmarks/mixed_layout_benchmark.cpp` (`PJ_BUILD_DEMOS`) also uses.
-- `main_window_layout_exit_test`: its last case leaves an import parked for destructor-time shutdown, so suite order
-  and teardown are part of the test.
-- `main_window_layout_import_*_test` (lifecycle, alive, cancel, binder, e2e): import supersession, cancellation,
-  rollback and binding, each with its own mock-plugin path definition that must not reach other sources; the e2e
-  suite sandboxes HOME/XDG before `QApplication` and skips unless its `MCAP_CLOUD_E2E_*` environment is set.
-- `file_loader_test`, `source_promotion_host_test`, `headless_descriptor_provider_session_test`,
-  `layout_import_batch_test`: per-suite plugin-path definitions over the shared `pj_app_loader_testlib` object library
-  (the loader sources compile once).
+- `scene3d_rhi_app_smoke` (Linux, `qrhi-opengl`): runs `packaging/smoke/render_check.sh` against the built app on
+  OpenGL (plots, Scene3D view and media viewer).
+- `AppAcceptsGeometryOffXcb`: verifies `-geometry` acceptance off XCB.
+- `pj_app_gui_tests.dpr2.*`: DPR-2 (`QT_SCALE_FACTOR=2`) rerun of `McpServerTest.UiTools*`.
+- `CustomWidgetE2E.*`: end-to-end Custom Widget plugin suite (Linux XDG sandbox, `pj_custom_widgets/tests/E2E.cmake`).
+- `MainWindowLayoutExitTest` (`main_window_layout_exit_test`): its last case leaves an import parked for
+  destructor-time shutdown, so suite order and teardown are part of the test.
+- `MainWindowLayoutImport{Alive,Cancel,Lifecycle,Binder,E2E}Test` (`main_window_layout_import_*_test`): import
+  supersession, cancellation, rollback and binding, each with its own mock-plugin path definition that must not reach
+  other sources; the E2E suite sandboxes HOME/XDG before `QApplication` and skips unless its `MCAP_CLOUD_E2E_*`
+  environment is set.
+- `FileLoaderTest` (`file_loader_test`), `SourcePromotionHostTest` (`source_promotion_host_test`),
+  `HeadlessDescriptorProviderSessionTest` (`headless_descriptor_provider_session_test`), `LayoutImportBatchTest`
+  (`layout_import_batch_test`): per-suite plugin-path definitions over the shared `pj_app_loader_testlib` object
+  library (the loader sources compile once).
 - `mcp_bridge_test` (Linux): runs the built `plotjuggler4 --mcp` offscreen and drives `--mcp-bridge` over stdio in a
   private HOME/XDG sandbox. The in-process server cases are `McpServerTest` (GUI runner) and the gates
   `McpHttpParsing`/`McpEnvelope` (unit runner).
-- `splash_meme_pool_test`: compiles `Splashscreen.cpp` standalone with `PJ_MEMES_SOURCE_DIR`.
+- `SplashMemePoolTest` (`splash_meme_pool_test`): compiles `Splashscreen.cpp` standalone with `PJ_MEMES_SOURCE_DIR`.
 - `ExportedSymbolsGuard`: a script test, enabled where `nm` can inspect the executable's exported symbols.
 
 ## Known gaps
 
+- A layout saved from a window never shown writes the sizes its splitters have before their first layout: 50/50 for
+  each dock split (`PlotDocker`), placeholders for the main and right toolbar splitters (`saveChromeState`,
+  `saveRightPanelState`). No path saves from such a window today, since `main.cpp` shows the window before it loads
+  anything, and a tab of a shown window saves its split right without being visited (the restart case of
+  `SavedStateFamiliesTest` compares raw bytes); its never-shown cases skip on it, naming the difference.
+- A kept transform restored into the history states (`addToHistoryStates`) is ordered by `DerivedObjects::orderEntries`
+  over the state's entries, which leave out history-exempt transforms: where a non-exempt transform reads an exempt
+  one's output, that order can differ from a `kHistory` capture's, which orders with the exempt one present.
+- "Remove all" only asks the toolbox imports to stop (`requestStopActiveIngests`, cooperative): a toolbox that
+  ignores it, or writes through its write surface, keeps running; its writes into a removed dataset fail, but it can
+  create a new dataset after the wipe.
+- "Remove all" during startup: a startup load's terminal that `discardAll` delivers can still post its
+  `loadLayoutFromPath` (`QTimer::singleShot(0)`), which then runs after the wipe (one event-loop window).
 - Startup with `-d` and `-l`: the batch question leaves out every file the layout configures, on the prediction that
   its preset is used. A plugin that refuses the preset, or a named plugin that is not installed, then opens one
   dialog per file with no "ask once" choice. Unattended, a preset the plugin refuses fails that file.
@@ -811,19 +1093,21 @@ Suites with their own executable and ctest entry, and why:
 - A layout saved on Linux or macOS with data outside its folder, opened on Windows: the element qualifiers
   (`QDir::cleanPath`) and the `<fileInfo>` paths (`QFileInfo::absoluteFilePath`) may normalise a drive-less absolute
   path differently, so a `-d` file can miss its saved configuration (reasoning from the code, not run on Windows).
+- On Windows, a layout saved, loaded and saved again can change the line ends of a Luau filter's script (seen by
+  `OperationDriverTest` on Windows CI; not traced).
 - The title-bar ingest strip is wired but hidden (`kShowTitleBarIngestStrip`); its keep/discard prompt path is
   exercised only when the flag is turned on.
-- `StreamingSourceManager` supports several sessions, but the left panel drives one active stream at a time.
 - A stream started after Record is pressed is not recorded (taps attach at capture start).
 - Streaming sources do not report through the load diagnostic sink.
 - A stream's layout record stores the plugin's configuration verbatim, credentials included.
+- In the browser, "Save Layout with Sources" refuses, with the generic staged-path message, while a running stream's
+  configuration names a file picked in a stream dialog: stream picks are not saved as side files (from the code, not run).
 - The curve list does not mark pending items (an advertised placeholder before its first sample, an unresolved wire)
   or scene views embedded in a toolbox panel as displayed.
 - Removing curves rebuilds the whole curve tree (`CurveListPanel::onCatalogItemsRemoved`); expansion and scroll are
   restored, the selection is not.
-- A derived object skipped at a `kRetainAndDiagnose` load (`--layout`, a cloud import) is not recreated when its
-  input arrives later (a late import, a stream), while a curve plotting its output stays a pending intent waiting for
-  it. The kept entries (`kept_derived_`) hold what a retry would need; nothing retries them yet.
+- Removing one dataset leaves its Custom Widget wires pending, so they bind again when the same source returns; the
+  Log panels and scene docks drop theirs (`removeDatasetData`), and "Remove all" drops every wire.
 - In-band embedded assets are not routed to Scene3D docks on load.
 - The Source Timeline's "Align starts", "Align ends" and "Reset" keep every plot's view, as a drag does, so a plot
   showing only a dataset they move is left on its old window, empty, until zoomed out (from the code, not

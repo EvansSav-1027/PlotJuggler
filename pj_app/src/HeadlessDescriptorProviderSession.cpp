@@ -23,6 +23,7 @@
 #include "pj_runtime/ExtensionCatalogService.h"
 #include "pj_runtime/SessionManager.h"
 #include "pj_runtime/ToolboxRuntimeHost.h"
+#include "pj_runtime/TsanAnnotations.h"
 
 namespace PJ {
 
@@ -59,14 +60,18 @@ Expected<HeadlessDescriptorProviderSession::Ptr> HeadlessDescriptorProviderSessi
 
   ToolboxRuntimeHost::Callbacks callbacks;
   // The data half of MainWindow's on_data_changed. Refreshing the time reference matters: without it the t0
-  // origin can stay at the 0 it took before any data existed. The presentation half (TF bridging, playback focus,
-  // Custom Topics rows) is MainWindow's, through its batch-scoped SessionManager observers.
+  // origin can stay at the 0 it took before any data existed. The row publication (SessionManager::publishDatasetRows)
+  // drains the canonical TF the ingest tap does not feed and tells the docks, as on_transforms_written does for
+  // write-surface TF; the presentation half (playback focus, Custom
+  // Topics rows) is MainWindow's, through its batch-scoped SessionManager observers.
   callbacks.on_data_changed = [self](std::vector<DatasetId> ingested_datasets) {
     self->catalog_.rebuildFromDatastore();
     for (const DatasetId id : ingested_datasets) {
       self->session_.refreshDatasetTimeReference(id);
     }
   };
+  wireToolboxTransformsWritten(callbacks, self->session_);
+  wireToolboxRowsFlushed(callbacks, self->session_);
   callbacks.on_message = [self](PJ_toolbox_message_level_t level, std::string message) {
     emitDiagnosticTo(
         self->diagnostics_, toolboxDiagnosticLevel(level), self->source_name_.toStdString(),
@@ -88,9 +93,11 @@ Expected<HeadlessDescriptorProviderSession::Ptr> HeadlessDescriptorProviderSessi
   callbacks.on_ingest_finished = [self](DatasetId dataset) {
     const auto token_it = self->ingest_tokens_.find(dataset);
     if (token_it != self->ingest_tokens_.end()) {
-      // The producer reports no outcome; kCompleted would claim a success nobody saw.
-      self->session_.endIngest(token_it->second, IngestOutcome::kUnknown);
+      // Erase first: endIngest publishes and emits synchronously, and an observer may start or end an import.
+      const IngestToken token = token_it->second;
       self->ingest_tokens_.erase(token_it);
+      // The producer reports no outcome; kCompleted would claim a success nobody saw.
+      self->session_.endIngest(token, IngestOutcome::kUnknown);
     }
   };
 
@@ -176,20 +183,17 @@ Expected<HeadlessDescriptorProviderSession::JobId> HeadlessDescriptorProviderSes
     if (!cb) {
       return;
     }
-    QMetaObject::invokeMethod(this, [cb, dataset]() { cb(dataset); }, Qt::QueuedConnection);
+    tsan::invokeQueued(this, [cb, dataset]() { cb(dataset); });
   };
   auto queued_terminal = [this, job_id, cb = std::move(on_terminal)](
                              DescriptorImportOutcome outcome, std::string message) {
-    QMetaObject::invokeMethod(
-        this,
-        [this, job_id, cb, outcome, message = std::move(message)]() {
-          // Conclude before the owner callback, which may call startImport again.
-          concludeJob(job_id);
-          if (cb) {
-            cb(outcome, message);
-          }
-        },
-        Qt::QueuedConnection);
+    tsan::invokeQueued(this, [this, job_id, cb, outcome, message = std::move(message)]() {
+      // Conclude before the owner callback, which may call startImport again.
+      concludeJob(job_id);
+      if (cb) {
+        cb(outcome, message);
+      }
+    });
   };
 
   auto job = view_.startImport(request, std::move(queued_dataset), std::move(queued_terminal));

@@ -198,6 +198,8 @@ class SessionManager : public QObject {
   /// Where on-demand runs read TF from. The shell owns the service and may destroy it first (held as a QPointer).
   /// Without one, runs see no TF. GUI thread.
   void setTransformService(TransformService* service);
+  /// The service setTransformService gave, or null (none given, or already destroyed). GUI thread.
+  [[nodiscard]] TransformService* transformService() const;
   /// Replaces the clock the TF snapshot brake reads; for tests.
   void setTfClock(std::function<std::chrono::steady_clock::time_point()> clock);
   /// The image decoder on-demand scripts use (pj_app's `SceneImageDecoder`, so the runtime links no codec). A run
@@ -342,9 +344,38 @@ class SessionManager : public QObject {
   // Announces data written straight to the DataEngine (file and stream ingest bypass commitChunks); without it plot
   // adapter caches never invalidate. `live` reaches samplesIngested: follow-live consumers act only on it. A live
   // announcement first requests the on-demand recipes of its datasets at their live edge: the datasets of `ids`,
-  // and `dataset`, so a tick of object topics only (no scalar ids) still reaches them.
+  // and `dataset`, so a tick of object topics only (no scalar ids) still reaches them. A `dataset` that no longer
+  // exists announces nothing: a stream tick or an ingest end queued before its removal runs after it, and would mark
+  // it live again and wake every consumer for it.
   void notifyIngest(QVector<PJ::TopicId> ids, bool live = false, std::optional<DatasetId> dataset = std::nullopt);
-  /// `dataset_id`'s stream ended: its on-demand series compute the tail past their live edge (`SeriesRunner::endLive`).
+
+  /// Publishes rows a producer wrote straight into `dataset_id`'s topics (a write host's flush during a file load or a
+  /// toolbox import): the eager filters advance one time slice (`DataProcessorService::advanceSliced`; the rest
+  /// follows on later event-loop turns, until derivedSettled), the marker rules on the topics go stale, then
+  /// notifyIngest announces the topics and the filter outputs the slice advanced, then publishDatasetTransforms. While
+  /// a refill is open the rows are only announced. A removed dataset publishes nothing. Live streams use their own
+  /// tick.
+  void publishDatasetRows(DatasetId dataset_id);
+
+  /// Publishes `dataset_id`'s TF (TransformService::publishTransforms: the store entries no ingest tap feeds, and
+  /// datasetTransformsReady). Nothing while a refill is open (the drain writes the active buffer, which a rollback
+  /// keeps, so an aborted reload's transforms would stay; the publication after commitReplacingLoad drains the new
+  /// generation whole), for a removed dataset, or without a TransformService. Every TF publication of rows a producer
+  /// wrote goes through here.
+  void publishDatasetTransforms(DatasetId dataset_id);
+
+  /// Clears and rebuilds `dataset_id`'s TF buffer from every surviving TF topic in the ObjectStore
+  /// (`TransformService::rebuildFromStore`), e.g. after a derived TF topic is edited, emptied or retired. No-op while
+  /// a refill is open, for a removed dataset, or without a TransformService.
+  void rebuildDatasetTransforms(DatasetId dataset_id);
+
+  /// No filter or transform has work left (`DataProcessorService::materializationPending`) and no on-demand series or
+  /// scripted TF chunk is queued or running (`MaterializeQueue::idle`): every derived output is current with its input.
+  /// A load's terminal comes before it when the load leaves a backlog.
+  [[nodiscard]] bool derivedSettled() const;
+
+  /// `dataset_id`'s stream ended: its on-demand series compute the tail past their live edge (`SeriesRunner::endLive`),
+  /// and the hold-join transforms emit the rows they held back (`DataProcessorService::setDatasetLive`).
   void notifyStreamEnded(DatasetId dataset_id);
   /// A live announcement within the TF brake period (`kTfSnapshotPeriod` on `setTfClock`'s clock).
   [[nodiscard]] bool isLive(DatasetId dataset_id) const;
@@ -366,11 +397,12 @@ class SessionManager : public QObject {
       DatasetId dataset_id, QString label, quint64 total, bool cancellable, IngestCancelFn on_cancel,
       IngestStop stop = IngestStop::kKeepOrDiscard);
 
-  /// Stale tokens are ignored. Publishes the dataset's flushed topics through notifyIngest first, so data appears
+  /// Stale tokens are ignored. Publishes the dataset's flushed rows through publishDatasetRows first, so data appears
   /// before the progress number announcing it.
   void updateIngest(IngestToken token, quint64 current, quint64 total);
 
-  /// Stale tokens are ignored. Reports kCancelled whatever `outcome` is when a cancel was accepted.
+  /// Stale tokens are ignored. Publishes the dataset's rows through publishDatasetRows first: a producer's final flush
+  /// lands after its last progress tick. Reports kCancelled whatever `outcome` is when a cancel was accepted.
   void endIngest(IngestToken token, IngestOutcome outcome);
 
   /// True when the ingest is stopping. False when refused: unknown or stale token, already ended, not cancellable,
@@ -428,15 +460,20 @@ class SessionManager : public QObject {
   /// Marks stale the marker rules whose inputs are among `changed` (file commit, streaming tick); the batch engine
   /// re-runs them on the pool behind its brake. A topic whose stamp (newest timestamp, row count, retention floor,
   /// series generation) has not moved since the last call is dropped, since a streaming tick names every topic of
-  /// its dataset. `scope` is the dataset whose data moved, bounding an `all_datasets` rule to it; 0 only when the
+  /// its dataset. Stamps are recorded with no rule installed too, so a rule installed on a quiet stream is not run
+  /// again by the next tick; the cost is one lookup and one metadata read per listed topic, no pass over samples.
+  /// `scope` is the dataset whose data moved, bounding an `all_datasets` rule to it; 0 only when the
   /// change belongs to no single dataset.
   void recomputeMarkersForChanged(const std::vector<TopicId>& changed, DatasetId scope = 0);
 
-  // Folds `sources` (each with a raw timestamp shift) into `anchor`. Order: datasetAboutToBeReplaced for the anchor
-  // and every source, engine merge, object-store merge, notifyIngest of the anchor's changed topics. nullopt when the
-  // engine rejected the merge (the store is untouched, so the caller must not remove the sources), unlike a merge
-  // that folds no topics (an empty report). The caller picks the anchor and shifts and, on success only, updates the
-  // catalog. Runs no event loop; rebuild the catalog after it returns.
+  // Folds `sources` (each with a raw timestamp shift) into `anchor`. Order: the checks the engine would refuse on,
+  // datasetAboutToBeReplaced for the anchor and every source, every processor reading a source detached, engine
+  // merge, object-store merge, marker merge, the anchor's own processors replayed over its merged topics, the detached
+  // ones installed on the anchor (which replays them), notifyIngest of the anchor's changed topics and the replayed
+  // outputs. nullopt when the merge is refused (unknown anchor or source, a source that is the anchor or listed twice):
+  // nothing changed, so the caller must not remove the sources. A merge that folds no topics gives an empty report.
+  // The caller picks the anchor and shifts and, on success only, updates the catalog. Runs no event loop; rebuild the
+  // catalog after it returns.
   std::optional<DatasetMergeReport> mergeDatasets(DatasetId anchor, const std::vector<DatasetMergeSource>& sources);
 
   // Registers or replaces one object topic's parser; called from streaming worker threads. A replaced slot is
@@ -511,6 +548,14 @@ class SessionManager : public QObject {
   // processors stay bound to the erased topics, for a caller that restores them right after (a fan-out reload).
   bool removeDataset(DatasetId dataset_id, bool remove_dependent_processors = true);
 
+  // Empties `dataset_id`'s scalar chunks, object entries and TF in place, keeping the dataset, its topics, columns,
+  // schemas, parsers, catalog items and derived recipes so live streams and bound views keep running. Order: cancel
+  // in-flight derived runs, emit datasetAboutToBeReplaced synchronously for `dataset_id` (and any other dataset owning
+  // a dependent processor output), clear the stores and TF, reset stateful processors, re-run marker rules, drop the
+  // dataset's time-origin pin, publish empty TF and announce via notifyIngest(live=false) and datasetDataCleared.
+  // GUI thread. No-op for an unknown dataset.
+  void clearDatasetData(DatasetId dataset_id);
+
   // Every topic removeDataset() erases, retired ones included: a merge or a reload retires topics a processor may
   // still read, and listTopics() hides them. Empty for an unknown dataset.
   [[nodiscard]] std::vector<TopicId> datasetTopicIds(DatasetId dataset_id) const;
@@ -530,9 +575,19 @@ class SessionManager : public QObject {
   // stamped live (isLive) and before the on-demand recipes follow the live edge: a listener needing either defers.
   void dataPublished();
 
-  // Emitted before a reload swaps a dataset's chunks in place. Bound adapters drop cached chunk pointers
-  // synchronously; the DatasetId and TopicIds stay valid.
+  // Emitted before a reload swaps a dataset's chunks or clearDatasetData empties them in place. Bound adapters drop
+  // cached chunk pointers synchronously; the DatasetId and TopicIds stay valid.
   void datasetAboutToBeReplaced(PJ::DatasetId dataset_id);
+
+  // removeDataset erased the dataset, after re-basing the time origin.
+  void datasetRemoved(PJ::DatasetId dataset_id);
+
+  // clearDatasetData emptied `dataset_id`'s samples and object entries in place, keeping the dataset and its topics.
+  void datasetDataCleared(PJ::DatasetId dataset_id);
+
+  // evictObjectTopics removed object topics from the store (a trash, a merge's folded sources, a refill's vanished
+  // topics). GUI thread. The streaming pause buffer drops their paused twins on it.
+  void objectTopicsEvicted();
 
   // A refill of the dataset begins: emitted before datasetAboutToBeReplaced, while the dataset still holds its prior
   // data and before refillOpen turns true. A listener reads now what it must keep for the refill's duration.
@@ -540,6 +595,10 @@ class SessionManager : public QObject {
   // The dataset's refill committed or rolled back, after the time origin was re-pinned from the data left. The
   // playback range is recomputed on it: a rollback that restores only object topics notifies no ingest.
   void refillClosed(PJ::DatasetId dataset_id);
+
+  // derivedSettled() changed: false when a flush or a create leaves processor work for later slices, true once it is
+  // done. GUI thread.
+  void derivedSettledChanged(bool settled);
 
   // Plot markers changed. No payload (an all-datasets rule touches every dataset): listeners re-derive their rows
   // through publishedMarkerScopes (MarkerTopics.h).
@@ -587,6 +646,10 @@ class SessionManager : public QObject {
   void announceRefill(PJ::DatasetId dataset_id);
   void openRefill(PJ::DatasetId dataset_id);
   void closeRefill(PJ::DatasetId dataset_id);
+  // publishDatasetTransforms (rebuild false) and rebuildDatasetTransforms (true).
+  void syncDatasetTransforms(DatasetId dataset_id, bool rebuild);
+  // Emits derivedSettledChanged when derivedSettled() differs from the last value emitted.
+  void notifyDerivedSettledIfChanged();
 
   // Datasets owning `topic_ids` (dataset 0 skipped). Take it before removing the topics, whose descriptors are needed.
   [[nodiscard]] std::unordered_set<DatasetId> datasetsOwningObjectTopics(
@@ -702,6 +765,7 @@ class SessionManager : public QObject {
   std::unique_ptr<EnginePool> engine_pool_;
   // After the pool and the budget: destroyed first, its scheduler cancelling the runs the pool then joins.
   std::unique_ptr<OnDemandService> on_demand_;
+  bool derived_settled_ = true;  // the last derivedSettledChanged value
   /// On the display axis: an offset change moves the raw instant the series receive.
   std::map<DatasetId, DisplaySeconds> series_visible_start_;
   void pushSeriesVisibleStarts();
@@ -722,7 +786,9 @@ class SessionManager : public QObject {
   std::unordered_map<DatasetId, std::chrono::steady_clock::time_point> live_at_;
   // Built after object_store_ and data_engine_.
   std::unique_ptr<BatchEngine> batch_engine_;
-  // What recomputeMarkersForChanged last saw of each topic.
+  // Records the stamps of `changed` and returns the names of the topics that moved since their last stamp.
+  std::vector<std::string> stampMarkerInputs(const std::vector<TopicId>& changed);
+  // What stampMarkerInputs last saw of each topic.
   struct MarkerInputStamp {
     Timestamp time_range_max = 0;
     uint64_t total_row_count = 0;
@@ -757,12 +823,13 @@ class SessionManager : public QObject {
 /// then detaches the dataset's prior data into a snapshot, leaving every TopicId/ObjectTopicId registered and empty
 /// so a progressive refill writes back into the same ids. Destroyed without commit() it rolls back: the exact prior
 /// scalar and object data, and the parser each prior object topic was bound to (only for topics the dataset still
-/// owns: a topic removed mid-refill stays unbound, its raw id may be reused); topics the refill added are retired or
-/// removed with their parsers, and the UI is re-notified. The parsers matter: a replacement load's parser lands in the
-/// same slot, so without them a rolled-back topic would decode prior bytes with the replacement's schema.
+/// owns: a topic removed mid-refill stays unbound, should a requested id take its raw id); topics the refill added are
+/// retired or removed with their parsers, and the UI is re-notified. The parsers matter: a replacement load's parser
+/// lands in the same slot, so without them a rolled-back topic would decode prior bytes with the replacement's schema.
 ///
-/// GUI thread; no event loop between construction and commit/rollback. Does not touch the dataset's TF buffer:
-/// FileLoader owns the TransformService and rebuilds TF after a rollback from the restored ObjectStore.
+/// GUI thread; no event loop between construction and commit/rollback. Does not touch the dataset's TF buffer: the
+/// replacement's transforms go to TransformService's staging buffer, which FileLoader commits or drops
+/// (commitReplacingLoad / abortReplacingLoad); publishDatasetRows drains no TF while the refill is open.
 class RefillGuard {
  public:
   RefillGuard(SessionManager& session, DatasetId dataset_id);
@@ -772,11 +839,12 @@ class RefillGuard {
   RefillGuard(const RefillGuard&) = delete;
   RefillGuard& operator=(const RefillGuard&) = delete;
 
-  /// Keeps the refilled data; the destructor then does nothing.
+  /// Keeps the refilled data and re-runs the dataset's marker rules once over it; the destructor then does nothing.
+  /// Call after pruneVanishedTopics and after the catalog shows the refilled dataset: a rule reads its inputs through
+  /// the catalog, and one over a topic the reload dropped must fail as a fresh run does, not draw an empty set.
   void commit();
-  /// Replays processor outputs after the final raw flush and before pruneVanishedTopics, then re-runs the dataset's
-  /// marker rules once (the replay does not fire the outputs-changed sink). On failure the transaction stays live for
-  /// the destructor's rollback.
+  /// Replays processor outputs after the final raw flush and before pruneVanishedTopics (the replay does not fire the
+  /// outputs-changed sink). On failure the transaction stays live for the destructor's rollback.
   [[nodiscard]] Status recomputeProcessors();
   /// Retires prior topics the reloaded file no longer has: a prior topic still empty after the refill (every prior
   /// topic was emptied; the refill writes back only those present), including one declared with zero rows. In a
@@ -789,6 +857,8 @@ class RefillGuard {
 
  private:
   void rollback();
+  // Every rule bound to the dataset, and every all-datasets rule, run now; their inputs stamped.
+  void rerunMarkerRules();
 
   SessionManager* session_ = nullptr;  // null after a move, so the moved-from destructor does nothing
   DatasetId dataset_id_ = 0;

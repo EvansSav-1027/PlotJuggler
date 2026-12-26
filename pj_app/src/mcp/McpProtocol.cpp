@@ -384,7 +384,9 @@ json appToolEntries() {
           "get_status",
           "Start here. Loaded datasets (id, name, path, loader config; live streams carry stream), the stream "
           "sources start_stream can start, time range, current time, your agent id and tabs, whether "
-          "PlotJuggler has the user's focus and any dialog the user has open. A config's secrets (passwords, "
+          "PlotJuggler has the user's focus and any dialog the user has open. derived_settled: false while filters "
+          "and transforms still catch up with rows a load wrote (their outputs then lag their inputs); wait_for "
+          "until=derived_settled waits for it. A config's secrets (passwords, "
           "tokens) read as \"<redacted>\". rendering: how many times the main window drew in the last second "
           "(frames_last_s; floating docks not counted) and ms_since_last_frame (null before the first). While "
           "playing, frames_last_s near the display or playback rate means the window draws, 0 or 1 means it is "
@@ -436,7 +438,9 @@ json appToolEntries() {
                  {"description", "source settings JSON; get_status shows a live stream's config, as a template"}}}},
               {"source"})),
       toolEntry(
-          "stop_stream", "Stop a live stream; its data stays loaded. dataset: a live stream from get_status.",
+          "stop_stream",
+          "Stop a live stream; the data it published stays loaded, and rows held back while streaming is paused are "
+          "dropped. dataset: a live stream from get_status.",
           schema({{"dataset", dataset}}, {"dataset"})),
 #ifndef PJ_TARGET_WASM
       toolEntry(
@@ -475,9 +479,13 @@ json appToolEntries() {
           "one top-level class T (its id is set for you), @staticmethod create(params) returning T(), and "
           "calculate(self, time, value, *more_inputs); imports limited to math, cmath, statistics. A Luau script "
           "returns a class: return { name=\"X\", create = function(params) local s = {}; return { calculate = "
-          "function(t, v) ... return y end } end } (the id is set for you). t is seconds, v the input; keep state "
-          "in the instance (integrators, bias removal). Several inputs are joined on equal timestamps (fields of "
-          "one message always are; inputs that share none are refused): calculate(t, v, v1, v2, ...). Several "
+          "function(t, v) ... return y end } end } (the id is set for you). t is seconds since the node's first "
+          "sample (pj.time_origin is that sample's time in nanoseconds: an exact pj.int64 in Luau, an int in "
+          "Python), v the input; keep state in the instance (integrators, bias removal). Several inputs are "
+          "joined on equal timestamps (fields of one message always are; inputs that share none are refused): "
+          "calculate(t, v, v1, v2, ...). For inputs at different rates declare join=\"hold\" on the class: "
+          "calculate then runs for every sample of the first input, with each other input at its newest sample "
+          "at or before that time. Several "
           "outputs: pass `outputs` [names] and return that many numbers; they become topics <name>/<output>. Text "
           "(state labels such as \"walking\"): declare output=\"string\" on the class (Luau table field or Python "
           "class attribute) and return strings; the user sees them in a State Transitions panel. "

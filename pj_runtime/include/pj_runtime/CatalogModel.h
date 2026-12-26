@@ -248,6 +248,12 @@ class CatalogModel : public QObject {
   /// object topic's name, qualified by its dataset label when another dataset has that topic too. nullopt for an
   /// unknown key. GUI thread only.
   [[nodiscard]] std::optional<std::string> pluginDropName(const QString& key) const;
+  /// The dataset label to show beside the scalar field `key` when another listed dataset has a scalar field of the
+  /// same curveDisplayName; nullopt for a name only one dataset has, an object topic, a placeholder or an unknown key.
+  /// The label is the one the tree lists, without a leading "[tag] " unless another label reads the same without
+  /// its own. A display hint, never an identity: itemsAdded, itemsRemoved, itemsChanged and cleared can change it.
+  /// GUI thread only.
+  [[nodiscard]] std::optional<QString> sharedNameQualifier(const QString& key) const;
   /// The key under which `dataset` lists the object topic `topic`, or nullopt when the catalog does not list it. A
   /// hash lookup: how a caller holding topic ids finds their rows without walking `items()`.
   [[nodiscard]] std::optional<QString> objectTopicKey(DatasetId dataset, ObjectTopicId topic) const;
@@ -299,6 +305,10 @@ class CatalogModel : public QObject {
   };
   [[nodiscard]] const ShownTopics& shownTopics() const;
   [[nodiscard]] std::vector<DatasetId> datasetIds() const;
+  /// For the runtime audits: a dataset the tree lists that the datastore no longer has, or under
+  /// a label other than the datastore's (the qualifiers agents and layouts send back resolve by it). One line per
+  /// mismatch; empty when consistent. The tree may lag new data, so a dataset not listed yet is no mismatch.
+  [[nodiscard]] QStringList consistencyViolations() const;
 
   // The datastore's raw DatasetInfo::source_name: no display name, no "name (2)" ordinal. Layout identity
   // resolution falls back to it when a saved DatasetId was reminted.
@@ -408,5 +418,23 @@ class CatalogModel : public QObject {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// Erases one dataset's storage, with no tombstone: a later load of the same source mints a new DatasetId. Removing a
+// single dataset goes through here, whoever removes it. Steps 2 to 4 are a memory-safety contract:
+//   1. its TF buffer (TransformService::invalidateDataset), first so it walks only this dataset's object topics;
+//   2. its object topics, so the catalog's itemsRemoved finds them gone and the scene layers drop them;
+//   3. its catalog items, so every curve adapter is torn down before its storage goes;
+//   4. SessionManager::removeDataset: the engine erase requires every reader invalidated first. Its datasetRemoved
+//      drops the dataset's paused rows from the streaming pause buffer.
+// The catalog is rebuilt when a removed processor's output lived in another dataset. `remove_dependent_processors` as
+// for SessionManager::removeDataset. The caller first stops every writer into the dataset (a stream, a load) and drops
+// its own references to it. GUI thread.
+void removeDatasetStorage(
+    SessionManager& session, CatalogModel& catalog, DatasetId dataset_id, bool remove_dependent_processors = true);
+
+/// CatalogModel::sharedNameQualifier, or nullopt without a catalog.
+[[nodiscard]] inline std::optional<QString> sharedNameQualifier(const CatalogModel* catalog, const QString& key) {
+  return catalog != nullptr ? catalog->sharedNameQualifier(key) : std::nullopt;
+}
 
 }  // namespace PJ

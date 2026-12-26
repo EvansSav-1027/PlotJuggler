@@ -29,10 +29,12 @@ add_library(pj_runtime STATIC
     src/GridRunner.cpp
     src/MarkerTopics.cpp
     src/MarkersRuntimeHost.cpp
+    src/MaterializeQueue.cpp
     src/NodeScheduler.cpp
     src/ObjectIngestTap.cpp
     src/OnDemandService.cpp
     src/SeriesRunner.cpp
+    src/TfRunner.cpp
     src/DiagnosticHistory.cpp
     src/ExtensionCatalogService.cpp
     src/HttpGet.cpp
@@ -44,8 +46,10 @@ add_library(pj_runtime STATIC
     src/PlaybackControlHost.cpp
     src/PlaybackEngine.cpp
     src/ParserRoutingService.cpp
+    src/PauseBuffer.cpp
     src/PlotTabsRuntimeHost.cpp
     src/QSettingsBackend.cpp
+    src/QtDiagnosticBridge.cpp
     src/RecipeGraph.cpp
     src/Recorder.cpp
     src/RecordingService.cpp
@@ -87,12 +91,15 @@ add_library(pj_runtime STATIC
     include/pj_runtime/BatchEngine.h
     include/pj_runtime/EnginePool.h
     include/pj_runtime/GridRunner.h
+    include/pj_runtime/MaterializeQueue.h
     include/pj_runtime/SeriesRunner.h
+    include/pj_runtime/TfRunner.h
     include/pj_runtime/TsanAnnotations.h
     include/pj_runtime/MarkersRuntimeHost.h
     include/pj_runtime/NodeScheduler.h
     include/pj_runtime/ObjectIngestTap.h
     include/pj_runtime/OnDemandService.h
+    include/pj_runtime/PauseBuffer.h
     include/pj_runtime/PlaybackControlHost.h
     include/pj_runtime/PlaybackEngine.h
     include/pj_runtime/PlaybackRate.h
@@ -100,6 +107,7 @@ add_library(pj_runtime STATIC
     include/pj_runtime/PlotTabsRuntimeHost.h
     include/pj_runtime/PluginSettingsKeys.h
     include/pj_runtime/QSettingsBackend.h
+    include/pj_runtime/QtDiagnosticBridge.h
     include/pj_runtime/RecipeGraph.h
     include/pj_runtime/RecordTap.h
     include/pj_runtime/Recorder.h
@@ -150,8 +158,7 @@ endif()
 if(EMSCRIPTEN)
     # The browser's streaming download (the page's fetch() into MEMFS).
     target_sources(pj_runtime PRIVATE src/BrowserFetch.cpp include/pj_runtime/BrowserFetch.h)
-    # DiagnosticHistory uses the lightweight QtDiagnosticBridge type. The wasm
-    # app compiles that bridge directly while the rest of marketplace is absent.
+    # A static web build has no marketplace library, but its headers stay includable.
     target_include_directories(pj_runtime PRIVATE ${CMAKE_SOURCE_DIR}/pj_marketplace/include)
 endif()
 
@@ -266,6 +273,9 @@ if(PJ_BUILD_TESTS)
         tests/grid_runner_test.cpp
         # On-demand series: demand-gated replays into a DataEngine topic, live appends, the life cycle.
         tests/series_runner_test.cpp
+        # Scripted TF creation: on-demand kFrameTransforms (TfRunner) and pinned static TF findings.
+        tests/scripted_tf_test.cpp
+        tests/scripted_tf_bench_test.cpp
         # links the shared marker engine the service drives
         tests/markers_runtime_host_test.cpp
         tests/data_processors_kind_router_test.cpp
@@ -297,6 +307,12 @@ if(PJ_BUILD_TESTS)
         tests/usage_counters_test.cpp
         tests/usage_reporter_test.cpp
         tests/app_session_test.cpp
+        # The streaming pause buffer: mirror, flush, reconcile against the primary, audit.
+        tests/pause_buffer_test.cpp
+        # A load's flush advances the processors in time slices; the settled state.
+        tests/sliced_flush_advance_test.cpp
+        # The playhead and time-origin policy table.
+        tests/playhead_policy_test.cpp
         tests/playback_engine_test.cpp
         # Qt6::Test supplies QSignalSpy for the displayOffsetChanged emission test.
         tests/session_manager_test.cpp

@@ -569,6 +569,7 @@ void Scene3DDockWidget::onDatasetTransformsReady(DatasetId dataset_id) {
   recomputeOrphanStates();
   // A progressive file load folds TF in while the tracker is paused, so setTrackerTime's time-gated refresh does not
   // fire; re-resolve at the current playhead.
+  invalidateTrackerRenderKey();
   onTrackerTime(last_tracker_display_);
   view_->invalidateContent();
 }
@@ -583,12 +584,31 @@ void Scene3DDockWidget::reconnectLiveSamples(SessionManager* session) {
     QObject::disconnect(live_samples_conn_);
     live_samples_conn_ = {};
   }
+  if (dataset_replace_conn_) {
+    QObject::disconnect(dataset_replace_conn_);
+    dataset_replace_conn_ = {};
+  }
   if (session == nullptr) {
     return;
   }
-  // A live stream has no FileLoader driving datasetTransformsReady, so streamed FrameTransform messages are folded
-  // into the TF buffer here; without it every sensor frame is orphan. samplesIngested fires on the UI thread after the
-  // retention trim; live=false (file load) is served by the FileLoader path.
+  // Drop TF-frame trail caches and invalidate the tracker gate when this dock's dataset is cleared or replaced so
+  // stale trails never survive with TF axes/connections hidden.
+  dataset_replace_conn_ = connect(session, &SessionManager::datasetAboutToBeReplaced, this, [this](DatasetId id) {
+    if (id != dataset_id_) {
+      return;
+    }
+    for (const SceneLayerInfo& info : layers()) {
+      if (auto* trail = dynamic_cast<pj::scene3d::TrailLayer*>(layerFor(info.topic_id));
+          trail != nullptr && trail->source().kind == pj::scene3d::TrailSource::Kind::kTfFrame) {
+        trail->clearTrail();
+      }
+    }
+    invalidateTrackerRenderKey();
+  });
+  // A live stream never reaches SessionManager::publishDatasetRows, so no datasetTransformsReady: streamed
+  // FrameTransform messages are folded into the TF buffer here; without it every sensor frame is orphan.
+  // samplesIngested fires on the UI thread after the retention trim; live=false (a publication) is served by
+  // datasetTransformsReady.
   live_samples_conn_ =
       connect(session, &SessionManager::samplesIngested, this, [this](const QVector<TopicId>&, bool live) {
         if (!live || transform_service_ == nullptr || tf_buffer_ == nullptr) {
@@ -831,6 +851,14 @@ bool Scene3DDockWidget::pruneEvictedObjects() {
       continue;
     }
     if (isLocalLayerId(info.topic_id)) {
+      // A robot model read from a topic goes with it, or it keeps a dead id and saves without its source. A layer
+      // switched to a topic source while none is loaded still holds its own synthetic id there: it stays.
+      if (const auto* robot = dynamic_cast<const RobotModelLayer*>(layerFor(info.topic_id));
+          robot != nullptr && robot->sourceType() == RobotModelLayer::SourceType::kTopic &&
+          robot->sourceTopicId().id != 0 && !isLocalLayerId(robot->sourceTopicId()) &&
+          store.descriptor(robot->sourceTopicId()).topic_name.empty()) {
+        dead.push_back(info.topic_id);
+      }
       continue;
     }
     if (store.descriptor(info.topic_id).topic_name.empty()) {

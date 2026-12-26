@@ -9,7 +9,16 @@ installed. An extension is a ZIP holding one or more plugin DSOs. Everything is 
 file and the artifacts are plain URLs. The module is desktop-only (the browser build hides the marketplace) and is
 consumed by `pj_app` through `pj_runtime`'s `ExtensionCatalogService`.
 
-![Architecture](diagrams/architecture.png)
+```
+registry.json (GitHub / custom URL)
+   └─► RegistryManager ──► resolveRegistryCandidates()
+                               │
+MarketplaceWindow ◄───► ExtensionManager (+ InstallQueue, StoreSession / .extensions.lock)
+                               ├──► DownloadManager (worker: HTTP, SHA-256, ZIP extract)
+                               ├──► PluginCheckRunner ──► pj-plugin-check (out-of-process admission)
+                               └──► extensions/<id>/  +  extensions.artifacts/<digest>/  +  extensions.profiles/loaded.json
+                                    (installed state is scanned from DSO embedded manifests; no installed.json)
+```
 
 ## Components
 
@@ -25,11 +34,11 @@ The embedded and standalone entry points consume the same libraries.
 | `RegistryManager` | Fetch the registry JSON (never cached), parse every record, then run the resolver. |
 | `resolveRegistryCandidates()` | Pure function: validate versions and SDK floors, pick one release per id. No network, filesystem or UI. |
 | `ExtensionManager` | Install, sideload, update, uninstall, downgrade-to-bundled, enable/disable, staged promotion, the removal journal, the writer lease, diagnostics. |
+| `InstallQueue` | The queue `ExtensionManager` owns: waiting requests, the running one, its state, the batch counts. |
 | `DownloadManager` | HTTP GET with progress, SHA-256 verification and ZIP extraction on a worker thread, under the archive budgets. |
 | `PluginCheckRunner` + `pj-plugin-check` | Out-of-process admission of freshly arrived bytes. |
 | `StoreSession`, `StoreWriteLease`, `ArtifactStore`, `loaded_profile`, `content_manifest` | Single-writer lease and the content-addressed object store. |
 | `PlatformUtils` | Platform id, standard directories, `canonicalStoreRoot()`. |
-| `QtDiagnosticBridge` | Adapts a `PJ::DiagnosticSink` to a queued Qt signal `diagnosticReported(level, source, id, message)`; the returned sink is thread-safe and may outlive the bridge (queued delivery is guarded by `QPointer`). |
 | `MarketplaceWindow` | The UI (see "UI and host integration"). |
 
 Helpers worth reusing before writing another: `sha256.hpp` (incremental SHA-256, file streaming; Qt-free because the
@@ -134,11 +143,11 @@ pins the first image".
 **Backups.** Every promotion moves the previous version into `.backup/`; restoring from it after a plugin that fails to
 load later is manual.
 
-**Guards.** One install or update runs at a time per manager. `install()` refuses an installed id and `update()` refuses
-a downgrade; both refuse an id with a staged removal (`update()` also one with a staged install), and an incompatible
-release (platform, ABI, SDK floor). A download is cancelled when free space is below a multiple of its size. `ExtensionManager`'s signals report
-progress, phases, success, failure, and the staged outcomes (`installPendingRestart`, `uninstallPendingRestart`,
-`downgradePendingRestart`, `installUnchanged`).
+**Guards.** One operation runs at a time per manager (see "Operation queue"). `install()` refuses an installed id and
+`update()` refuses a downgrade; both refuse an id with a staged removal (`update()` also one with a staged install), and
+an incompatible release (platform, ABI, SDK floor). A download is cancelled when free space is below a multiple of its
+size. `ExtensionManager`'s signals report progress, phases, success, failure, and the staged outcomes
+(`installPendingRestart`, `uninstallPendingRestart`, `downgradePendingRestart`, `installUnchanged`).
 
 **Download and extraction.** The whole archive is buffered in memory, verified (an absent checksum skips verification;
 `sha256:` with no digest fails as a malformed registry field; digest case is ignored) and extracted on a worker thread.
@@ -146,6 +155,32 @@ progress, phases, success, failure, and the staged outcomes (`installPendingRest
 front and an undeclared one while its bytes arrive, refuses non-regular entries and paths no extension has a reason to
 carry (absolute, drive letters, backslashes, `..`, device aliases), and a traversal guard runs as the second line of
 defence. Cancellation is observed at each entry and data block.
+
+## Operation queue
+
+Every marketplace operation goes through the `InstallQueue` the manager owns: `install()`, `update()`,
+`installFromLocalZip()`, `updateAll()`, `uninstall()` and `downgradeToBundled()` only enqueue, then run what can run.
+Nothing else starts an operation, so no caller can race the single-operation guard: a second window over the same
+manager, a click during a sideload's replace question and an Update All batch all wait their turn.
+
+- **State.** `InstallQueueState` is `kIdle`, `kRunning` (dispatched: running synchronously, or its download or archive
+  read in flight) or `kFinishing` (the completion handler runs: validation, the replace question, promotion).
+  `nextInstallQueueState()` is the one transition function: dispatch only from `kIdle`, transfer-done only from
+  `kRunning`, settle from either busy state back to `kIdle`. `kFinishing` stays busy because the replace question is a
+  modal loop that spins events and the transaction directory is still the handler's until it retires it.
+- **Order.** Three lanes, FIFO within each: user actions (install, update, uninstall, downgrade), then local ZIPs, then
+  the Update All batch, so a click is not stuck behind a batch. A request for an id, or an archive path (canonicalized),
+  already running or waiting is dropped.
+- **Dispatch.** `pumpQueue()` dispatches while the state is `kIdle`, emitting `installDispatched` before the request
+  runs (a sideload has no id, hence no `installStarted`, until its manifest is read). A request that starts no transfer
+  (uninstall, downgrade, a refusal) settles inside its run, so a chain of synchronous outcomes drains in one loop. A
+  transfer's completion handlers (finished, failed, cancelled) settle on exit through a scope guard, after their outcome
+  signals, then dispatch the next request. Re-entrant calls from a signal handler are no-ops; the outer loop picks up
+  what they queued.
+- **Batches.** A batch runs from the first dispatch out of an empty queue until it drains; staged outcomes
+  (`installPendingRestart`, `uninstallPendingRestart`, `downgradePendingRestart`) and install failures are counted, and
+  `installQueueSettled(staged, failed)` closes it after the last operation's own outcome signal. Outcomes reported with
+  nothing running (the startup promotion) belong to no batch.
 
 ## Removal journal
 
@@ -207,10 +242,13 @@ writer's lock is reclaimed, a slow writer's is never stolen. Contention ("close 
 an uncreatable lock file (a config dir that cannot hold one) produce different messages, because they call for opposite
 actions. Nothing reacquires the lease mid-session, so a read-only session stays read-only until the next launch.
 
-The lock file and every staging sibling derive from `PlatformUtils::canonicalStoreRoot()`: a `--plugin-dir` session or a
-test over its own temp dir never contends with the default store, while two names for one store (a symlinked install)
-always contend. The destructor cancels in-flight work first and releases the lease last, because an extraction worker
-writes into the store.
+The lock file and `StoreSession` siblings (`extensions.install_stage/`, `extensions.state/`, `extensions.artifacts/`,
+`extensions.extraction/`, `extensions.profiles/`) derive from `PlatformUtils::canonicalStoreRoot()`: a test over its
+own `StoreTempDir` never contends with the default store, while two names for one store (a symlinked install) always
+contend. In the app, `ExtensionCatalogService` always roots `ExtensionManager` on `marketplace_dir_` (even under
+`--plugin-dir`, which only reorders the load scan hierarchy), so a `--plugin-dir` app session shares the default store's
+lease. The destructor cancels in-flight work and deletes `downloader_` first and releases the lease last, because an
+extraction worker writes into the store.
 
 ## Identical-payload short-circuit
 
@@ -250,10 +288,11 @@ Every successful install is also mirrored into an immutable object store, and th
 
 ## Out-of-process admission
 
-The first look at bytes that just arrived (a registry download, a local archive, a promoted directory re-validated at
-its final path) is taken by `pj-plugin-check`, a Qt-free child process `PluginCheckRunner` starts on one directory with a
-wall-clock timeout. A plugin that aborts in a static initializer cannot take the application down, and opening a
-payload at its staging path in this process would pin that image. The helper prints one JSON document (schema 1:
+The first look at bytes that just arrived (a registry download, a local archive, and a staged update re-validated at its
+final path during startup promotion) is taken by `pj-plugin-check`, a Qt-free child process `PluginCheckRunner` starts
+on one directory with a wall-clock timeout. (Fresh registry installs and local ZIP sideloads run post-promotion
+re-validation in-process after out-of-process admission in staging.) A plugin that aborts in a static initializer cannot
+take the application down, and opening a payload at its staging path in this process would pin that image. The helper prints one JSON document (schema 1:
 `plugins`, `diagnostics`, `outcome` `admitted` or `rejected`) and exits 0 (admitted), 2 (usage) or 4 (no valid plugin);
 the runner reports a helper that produced no verdict (spawn failure, crash, timeout, malformed JSON) as unproven rather
 than as a bad plugin. The helper reports the Widget family as `"widget"`. Directories already admitted are inspected
@@ -262,8 +301,8 @@ timeout expires.
 
 ## Bundled (core) extensions
 
-Plugins shipped inside an installed build or AppImage live in the bundled dir (`<prefix>/lib/plotjuggler/plugins`,
-resolved relative to the executable). It is a seed source only and never a load path. The host side
+Plugins shipped inside an installed build or AppImage live in the bundled dir (`<prefix>/lib/plotjuggler/plugins` on
+Linux/Windows, `Contents/Resources/plugins` on macOS, resolved relative to the executable). It is a seed source only and never a load path. The host side
 (`ExtensionCatalogService`, described in `pj_runtime/docs/ARCHITECTURE.md`, "Extension catalog and parser routing")
 syncs it into the default extensions dir at every start, in every mode, before the plugin scan and after
 `ExtensionManager` applied pending work: an absent or unreadable id is copied, an older installed copy is refreshed
@@ -275,8 +314,9 @@ The marketplace side: the host hands the bundled id-to-version map to `setBundle
 actually wrote to `setSeededVersions()`. Membership in the bundled map makes an id **core**: `isBundled()` locks its
 uninstall while the installed version is at the bundled one, and `downgradeToBundled()` stages a revert when the
 installed version is ahead (applied on restart, like any staged action, and keeping the enable state). The lock is by
-id, so it survives updates. The map is handed over only when the manager is rooted on the default extensions dir; in a
-`--plugin-dir` session the manager governs the override folder, where a same-id copy is user-owned and nothing is core.
+id, so it survives updates. The map is handed over only in default mode (when `--plugin-dir` is not active); `ExtensionManager` itself remains
+rooted on `marketplace_dir_`, while `--plugin-dir` prepends an authoritative override folder to `PluginRuntimeCatalog`'s
+load hierarchy.
 A user cannot hold a core extension below the bundled version through the marketplace (the seed lifts it back); placing
 the older build in a custom Preferences folder does, because user-explicit tiers win version-blind. Folder precedence
 at load time is host policy (`PluginRuntimeCatalog`): `--plugin-dir`, then custom Preferences folders, then the
@@ -284,9 +324,10 @@ extensions dir.
 
 ## Diagnostics
 
-`ExtensionManager` reports lifecycle events (install, promotion, quarantine, removal failures, registry-fetch errors) on
-three channels at once: `diagnostics()` (a bounded ring buffer, `kMaxDiagnostics`) read by the window's Diagnostics
-dialog; the `diagnosticReported(id, message, is_error)` signal that feeds the status bar; and an optional
+`ExtensionManager` reports lifecycle events (install, promotion, quarantine, removal failures) on three channels at once
+(registry-fetch errors are handled by `MarketplaceWindow` in the status bar and dialog rather than written to
+`ExtensionManager`'s diagnostics): `diagnostics()` (a bounded ring buffer, `kMaxDiagnostics`) read by the window's
+Diagnostics dialog; the `diagnosticReported(id, message, is_error)` signal that feeds the status bar; and an optional
 `PJ::DiagnosticSink` constructor argument, so a host can fold marketplace events and its own plugin-load events into
 one chronological stream. The sink contract is the SDK's `pj_base/diagnostic_sink.hpp`; the standalone harness passes
 none. `hasUnsurfacedDiagnostics()` / `markDiagnosticsSurfaced()` let a re-opened window show a diagnostic once.
@@ -295,8 +336,8 @@ none. `hasUnsurfacedDiagnostics()` / `markDiagnosticsSurfaced()` let a re-opened
 
 The root is `QStandardPaths::AppDataLocation` (org/app pair `PlotJuggler`/`PlotJuggler4`, shared by the embedded host and
 the standalone app): Linux `~/.local/share/PlotJuggler/PlotJuggler4/`, macOS `~/Library/Application Support/...`,
-Windows `%LOCALAPPDATA%/PlotJuggler/PlotJuggler4/`. Every sibling below is named from the canonical extensions dir
-(`<extensions dir>.<suffix>`), so under `--plugin-dir` they sit beside the override folder.
+Windows `%LOCALAPPDATA%/PlotJuggler/PlotJuggler4/`. Store siblings (`extensions.*` and `.extensions.lock`) are named
+from `PlatformUtils::canonicalStoreRoot()`; `.extension_staging/` uses the configured `pending_dir_` (`<marketplace_dir>/.pending` for a custom marketplace dir), and `.backup/` currently always uses global `PlatformUtils::backupDir()` (`<config-root>/.backup`).
 
 ```
 <config-root>/
@@ -334,9 +375,9 @@ directory's mtime, `path` the scanned directory and `enabled` is true unless the
 host may seed the window with a loaded-plugin snapshot before the first render; it is initialization data, not a second
 source of truth.
 
-**Install and update.** Install requires a compatible, not-yet-installed extension; update requires a newer registry
-version and is staged, and a registry version older than the installed one is rejected with a diagnostic that keeps the
-local install. "Update All" stages every compatible update that is not already staged. A sideload over an installed id,
+**Install and update.** Install requires a compatible, not-yet-installed extension; update is staged (UI /
+`isUpdateCandidate()` requires a newer registry version, and `runUpdate()` rejects a downgrade with a diagnostic that
+keeps the local install). "Update All" stages every compatible update that is not already staged. A sideload over an installed id,
 whatever its version, asks for confirmation and is staged; with a byte-identical payload it reports success and
 changes nothing. An archive whose embedded ABI or SDK floor the host cannot satisfy is refused before anything is
 written.
@@ -379,16 +420,18 @@ sandboxing.
 `MarketplaceWindow` is one `.ui`-driven window on the app chrome (`PJ::Dialog`): a toolbar (category filters, search,
 Install local..., Update All, a gear button), the table, a details footer and a status line with a progress bar and a
 diagnostics button. There is no per-row button and no separate detail dialog: every action lives in the footer. While
-an install runs, further Install and Update clicks, local ZIPs and the Update All batch queue behind it (clicks first,
-then local ZIPs, then the batch), because the manager runs one install at a time; a restart-required dialog appears once per settled
-batch and a failure summary replaces a trailing success status.
+an operation runs, further actions wait in the manager's queue ("Operation queue"); the window holds no queue of its own
+and renders the manager's state: the running request and queue depth on the status line and a badge on every running or
+waiting row (both refreshed on `installDispatched`), a restart-required dialog and a failure summary on
+`installQueueSettled`.
 
 `pj_app` opens it from File ▸ Extensions Marketplace... (Ctrl+Shift+M, `MainWindow::onOpenMarketplace`): a
 `MarketplaceWindow` over the session's `ExtensionManager` is kept as a hidden controller and its `contentWidget()` is
 lifted into a closable, tab-migratable panel. When the panel closes and `installationsChanged()` is true the shell calls
 `ExtensionCatalogService::reload()`, which loads new plugins without a restart. The gear button emits
 `pluginPreferencesRequested`, which the shell answers by opening Preferences ▸ Plugins; the marketplace depends on no
-preferences UI. The Help ▸ Installed Extensions submenu is informational and lists loaded plugins.
+preferences UI. The Help ▸ Installed Extensions submenu is informational and lists loaded DataSource, MessageParser and Toolbox plugins
+(omits Widget plugins).
 
 **Recipes.**
 - A new registry field: add it to `Extension`, parse it in `RegistryManager::parseJson`, document it in the spec; a field
@@ -403,9 +446,13 @@ preferences UI. The Help ▸ Installed Extensions submenu is informational and l
 - No confirmation dialog before install, update or uninstall; only the sideload replace question is asked.
 - `DownloadManager::cancel()` exists, but the window has no cancel action.
 - No automatic restore from a backup after a plugin fails to load; backups are a manual recovery point.
+- `.backup/` is the global `PlatformUtils::backupDir()` (`<config-root>/.backup`), not a store sibling: a store on
+  another filesystem (a test's temp dir) backs up across volumes and shares backups with the default store.
 - The registry is fetched fresh each time (no cache, no TTL), and only one registry URL is supported.
-- Extension icons (`icon_url` is parsed, not shown), popularity metrics and an "N updates available" notification do not
-  exist.
+- Extension icons (`icon_url` is parsed, not shown) and popularity metrics do not exist (startup update-count
+  notification lives in `pj_app`'s `MainWindow::checkExtensionUpdates()` / `TitleBar`).
+- `MarketplaceWindow` does not disable mutating actions up front via `hasStoreWriteAccess()` when read-only (actions
+  fail on click).
 - The "Installed only" filter toggle exists in `marketplace_window.ui` but is hidden, so the installed filter cannot be
   reached from the UI.
 - Registry `plugins` entries (`Extension::plugins`, `ExtensionPlugin`) are never parsed, and `size_bytes` is ignored.

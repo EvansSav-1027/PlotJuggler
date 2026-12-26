@@ -1,6 +1,6 @@
 # pj_plotting architecture
 
-How the designs that span several classes work today. [`../CLAUDE.md`](../CLAUDE.md) holds the module's layout and
+How the designs that span several classes work today. [`../AGENTS.md`](../AGENTS.md) holds the module's layout and
 invariants; each header's doc-comment owns its API contract; measurements and platform findings are in
 [TECHNICAL_NOTES.md](./TECHNICAL_NOTES.md).
 
@@ -36,6 +36,31 @@ invariants; each header's doc-comment owns its API contract; measurements and pl
   curves' pens), `fillMissingCurveColors` (a saved plot's curves get the colours the plot would pick), and
   `prepareTabCopy` (Duplicate Tab and the layout's per-dataset tab copies).
 
+## Statistics panel
+
+`PlotStatsPanel` is a table with one row per curve of the plot it is bound to, over either the plot's visible X range
+or the whole series. "Show Data Statistics..." in the plot's context menu (a time-series plot with a curve, never an XY
+plot) calls `PlotWidget::showStatsWindow`, which shows it in one non-modal `Dialog` per plot.
+
+- **The numbers come from the datastore, not from the curve adapters.** An adapter serves a window around the visible
+  span, so it cannot answer for the whole series. `computeCurveStats` (`core/`, no Qt Widgets) maps the visible X range
+  to raw time through the display offset of the curve's own dataset, waits for a derived series to finish replaying
+  before a whole-series read (`DataEngine::awaitCompleteSeries`), copies the samples out through a reader and computes
+  the statistics after it is released, with `agent_tools::computeStats`, the function the agent tools use. A curve with
+  no series to read (a placeholder, a vanished topic) shows "no data"; a window with no finite value shows a dash, not 0.
+- **Refresh is coalesced.** `curveListChanged`, `curveVisibilityChanged`, `visibleXRangeChanged` (visible-range mode
+  only) and the display-offset signals request a refresh after a short delay; `samplesIngested` requests one after a
+  longer delay, and only when the batch touches a topic the plot draws. One single-shot timer serves all of them: a
+  request never postpones a refresh that is already pending, and a shorter delay pulls it forward. The visible range is
+  read when the timer fires, not in the slot, because the signal can fire before the axis map settles.
+- **The plot owns the window.** The `Dialog` is the plot's child: a layout restore or undo moves the plot, and the
+  window with it, into a new `DockWidget`, and a restore that drops the plot drops the window. `~PlotWidget` deletes it
+  before any member, because the panel reads the plot's curves; a switch to XY mode or to other data services deletes
+  it too. Since plots die before the session, so does the window.
+- **The title follows the dock.** `DockWidget` hands its name to its plot (`PlotWidget::setHostName`) on `setName`,
+  on an interactive rename and when it takes a plot, with the never-named `"..."` label as no name. The name travels
+  with the plot, so the title stays right after a restore puts the plot in another dock.
+
 ## Wheel zoom keys
 
 Holding X or Y constrains mouse-wheel zoom to that axis on the hovered plot, including a canvas with keyboard focus.
@@ -48,6 +73,37 @@ separate keyboard focus, release, auto-repeat and deactivation.
 On a time-series plot the magnifier clamps the window to the smallest non-degenerate one an integer-nanosecond saved
 viewport can represent (`plotting_detail::ulpAwareMinTimeXWidthSec`, about 2 ns, wider near epoch scale), because a
 smaller window would round to equal edges and could not survive save and load. An XY plot has no such quantization.
+
+## Zoom-out extent
+
+`PlotWidgetBase::maxZoomRect()` is the extent Zoom Out frames, the magnifier's wheel-out clamp and what the shell's
+linked zoom-out folds into its union: the visible curves' data, fitted to the canvas shape on an XY plot keeping its
+ratio. No path announces a change to it. `zoomLimitInputs()` is a key of everything the extent reads (the XY and
+keep-ratio modes, the canvas size when the extent fits it, the fixed Y edges, and per curve its identity, visibility
+and data bounding rect), and `reconcileZoomLimits()` recomputes the extent and the magnifier limits when the key moved since the last
+recompute; a plot with no visible data leaves the wheel unbounded, its extent being a placeholder frame. It runs at
+every replot, before `beforeCanvasReplot`, and in `maxZoomRect()` itself, so a reader between a change and the next
+replot (a linked zoom-out over plots in other tabs) also sees current data. A curve added, removed, hidden or shown, new
+samples, a display-offset move, a layout load or undo, a keep-ratio toggle and a resize all reach it that way. The key
+reads `boundingRect()`, which the PJ adapters cache until their next commit; the recompute also reads each curve's Y
+range from the datastore (TECHNICAL_NOTES "Zoom-out extent reconcile key").
+
+## Fixed Y edges
+
+`PlotWidget::setYLimits` fixes the bottom, the top, or both edges of the Y axis for every auto-fit: a fixed edge
+replaces the data's edge in `getVisualizationRangeY`, so Zoom Out, the vertical auto-zoom and the zoom-out extent (and
+with it the wheel-out clamp) all honour it. The other edge follows the data, kept a margin clear of the fixed one when
+the data lies beyond it, so the axis never collapses to zero height (Qwt draws an empty scale). Box zoom and pan stay
+free. A non-finite edge or Min at or above Max is refused. Accepting new limits re-fits Y at once, except during a
+layout load, whose saved viewport wins. The plot saves them as `<limitY min max>`, PJ3's element, with only the fixed
+edges; a `<plot>` without it loads with none (an undo to a snapshot from before they were set clears them), and an
+inverted pair loads as none and is a `widget_state` rejection. `PlotYRangePanel`, under the `CurveEditor` on the shell's
+`PlotConfigPanel` page, edits the focused plot's edges: a checkbox per edge; an unchecked field is greyed and follows
+the axis through `visibleYRangeChanged`, so ticking it fixes the edge in view. A Min above Max swaps the two once the
+edit settles (PJ3's rule); a Min equal to Max is refused and the row reverts. The header's "Default limits" button
+clears both. Each toggle, settled field edit or reset emits the plot's `undoableChange`.
+
+Known gap: an XY plot keeping its aspect ratio widens Y past the fixed edges when the canvas shape asks for it.
 
 ## Markers on a plot
 
@@ -97,28 +153,54 @@ markers" (`PJ::kAllDatasetsMarkerTopic`, `__all__`), each shown only when its to
   by `pj_app`'s `PendingDisplayBinder::flush` for each plot it bound curves on, moves it into the hidden set under the
   possibly reminted live id; ambiguous entries stay pending.
 
+## Curve titles
+
+A time-series curve's title is `PlotWidget::curveTitle`: `curveDisplayName`, followed by " [label]" while another
+loaded dataset has a series of that name (`CatalogModel::sharedNameQualifier`). The legend, the tracker's value box,
+the hover inspector, the curve editor and `PlotStatsPanel` show it (note: `PlotStatsPanel` reads `curve->title()` on
+refresh and does not subscribe to `curveTitlesChanged`); the curve's identity stays its `source_name`. The catalog's
+`itemsAdded`, `itemsRemoved`, `itemsChanged` and `cleared` schedule one `refreshCurveTitles` per event-loop turn, which
+re-titles what changed and emits `curveTitlesChanged`, never `curveListChanged`: the latter would re-fit the axes,
+rebuild the marker scopes, resync topic demand and record an undo step for a change that is display only. An XY
+curve's title is the user's alias, saved with the layout, and is never re-titled; nor is a curve keyed apart from its
+source series (the Filter Editor's filtered preview, titled by the panel). The State Transitions rows
+(`StateTransitionsController::seriesNamesChanged`) and the Filter Editor's source list use the same qualified name; a
+filter's output name keeps the bare one, so it does not depend on which other datasets are loaded.
+
 ## Curve visibility, colour and the tracker
 
 Every interactive change of a curve's visibility goes through one function, `PlotWidgetBase::setCurveVisible`
 (virtual): the curve editor's eye and a legend click (`PlotWidgetBase::eventFilter`). `PlotWidget`'s override adds what
-depends on the visible set: it marks the trackers stale, emits `curveVisibilityChanged(source_name, visible)` (the curve
-editor re-checks that row's eye, as `curveColorChanged` does for the swatch) and emits `undoableChange`. A call that
-changes nothing is a no-op with no undo step, which also stops the editor's eye, re-checked by the signal, from calling
-back into the plot. Calling `QwtPlotCurve::setVisible` directly leaves the tracker's value box, the editor and the undo
-history out of date. `onChangeCurveColor` likewise marks the trackers stale and emits `curveColorChanged`; its caller
-(the editor's picker) emits the undo step.
+depends on the visible set: it emits `curveVisibilityChanged(source_name, visible)` (the curve editor re-checks that
+row's eye, as `curveColorChanged` does for the swatch) and emits `undoableChange`. A call that changes nothing is a no-op
+with no undo step, which also stops the editor's eye, re-checked by the signal, from calling back into the plot. Calling
+`QwtPlotCurve::setVisible` directly leaves the editor and the undo history out of date (the tracker follows at the next
+replot). `onChangeCurveColor` likewise emits `curveColorChanged`; its caller (the editor's picker) emits the undo step.
 
-- **Trackers re-sample only when `trackers_stale_` is set** (curve-list and axis changes, a visibility or colour change,
-  a layout restore, an X-axis label format change: the date-time toggle can keep the tick division, so
-  `scaleDivChanged` alone misses it), at the next replot (`beforeCanvasReplot`), not at once: a curve just added has no window yet and
-  sampling it would copy its whole series. A path that changes what a tracker reads (a curve's visibility or pen) must
-  set the flag before it replots.
+- **Trackers reconcile at every replot.** `beforeCanvasReplot` builds `PlotWidget::trackerInputs()`, a key of what the
+  trackers read (both canvas maps, the X label format, and per curve its identity, `RevisionedSeries` content revision,
+  visibility, pen colour and title), and re-samples (`redrawTrackers`) when it differs from the last re-sample's. No
+  path has to announce a change: a curve added or removed, a zoom, a recolour, a restore, new samples under a still
+  cursor and a direct Qwt call all reach the value box at the next replot. Not at once: a curve just added has no window
+  yet, and sampling it would copy its whole series. What the key leaves out re-samples itself: the cursor
+  (`setTrackerPosition`), the reference, the display parameter, the theme (`changeEvent`), the value precision (the
+  shell re-seeds on `valuePrecisionChanged`) and the enabled state
+  (`setTrackerEnabled` clears the recorded key: enabling shows the box and every dot before they are sampled, so a
+  restore that leaves the key equal would keep a box with nothing in view). A curve whose data is not a
+  `RevisionedSeries` (a plugin dialog's chart preview, plain `QwtPointSeriesData` from `pj_dialog_host`) re-samples at
+  every replot.
+- **A hidden plot in a shown window skips the reconcile** (another tab, a closed dock): every non-live commit replots
+  every plot, and re-sampling the hidden ones cost more than the commit itself (TECHNICAL_NOTES "Tracker reconcile
+  key"). It leaves the recorded key alone, and `PlotWidget::showEvent` replots the overlays when the key moved: the raster
+  canvas does not replot on show. A plot whose window was never shown (tests) always reconciles. The MCP `ui_plot`
+  tool reads visible plots only.
 - **XY markers ride the same pass.** An XY plot has no tracker line: each curve's dot (`CurveInfo::marker`) is placed on
-  the sample at the last tracker time by `updateXYMarkers`, which `setTrackerPosition` and the stale pass
+  the sample at the last tracker time by `updateXYMarkers`, which `setTrackerPosition` and the reconcile pass
   (`redrawTrackers`) both run. It reads the curve's visibility and pen at that moment (the fill follows the pen through
   `PlotWidgetBase::syncMarkerColor`), so a hide, a recolour or a restore needs no refresh of its own.
 - **A layout restore** sets the pens and visibility of the curves it keeps directly (`applyCurveElement`): no per-curve
-  replot, signal or undo step. It marks the trackers stale; the shell refreshes a bound curve editor on re-bind.
+  replot, signal or undo step; the trackers follow at the caller's replot, and the shell refreshes a bound curve editor
+  on re-bind.
 
 ## Viewport persistence and the display offset
 
@@ -235,7 +317,8 @@ In `PlotRhiGeometry.h`, working in device pixels:
   by consecutive quads and their bevels (the bevel adds only its join point: 5 vertices and 9 indices per turning
   segment, 2 and 6 on a straight join; a collinear reversal starts a pair of its own, its normal flipped); fans, rings,
   boxes and dashed quads share their corners too.
-- The arrays are built in `QByteArray`s handed to `uploadStaticBuffer()` by implicit sharing (no copy).
+- The arrays are built in `QByteArray`s uploaded through `uploadStaticBufferInPieces()` (`pj_widgets/GraphicsApi.h`,
+  splitting at `kUploadGranule` = 64 KiB via `QByteArray::fromRawData` plus a tail copy under 64 KiB).
 
 ### Antialiasing
 
@@ -248,7 +331,10 @@ depth-stencil; 4 B per device pixel).
   does.
 - Horizontal and vertical `addLine()` lines (grid, marker lines, sticks, symbol strokes) and the Rect/Cross/HLine/VLine
   symbols sit on whole pixels like Qwt's (`snapToPixels()`: the logical coordinate rounded, then centred on its device
-  pixel for an odd device width, on a pixel edge for an even one); curves keep exact coordinates.
+  pixel for an odd device width, on a pixel edge for an even one); curves keep exact coordinates. Each axis snaps with
+  its own scale (render-target pixels over logical pixels): at a fractional dpr the target rounds each side to whole
+  pixels, so the two scales differ, and a snap with the other axis's scale drifts off the pixel centres across the
+  canvas.
 - `setSampleCount(n > 1)` still works (an MSAA colour buffer and its resolve, still no depth-stencil), for comparisons
   only.
 
@@ -349,7 +435,7 @@ supported symbol, Lines and Dots, marker line/symbol/label, the legend, `PlotMar
   (`retainedSampleScratchBytes()`).
 - **Failure cases** make a named pipeline fail through the `pjTestFailPipeline` dynamic property and count pipeline
   builds through `pjTestPipelineAttempts` (both only under `PJ_RHI_TEST_HOOKS`, defined in test-enabled desktop
-  builds, with the `pjTestRhi*` lifecycle counters `rhi_mixed_dock_test` reads; see `pj_widgets/GraphicsApi.h`): the
+  builds, with the `pjTestRhi*` lifecycle counters `rhi_mixed_dock_test` reads; see `pj_widgets/RhiTestHooks.h`): the
   raster fallback beside a still-rendering sibling, deferred while a popup is open, the bare canvas's banner and
   recovery without a retry per frame, a text-only failure that keeps the curves, and a canvas with no QRhi. A canvas
   that initialized a backend and then failed fails the render cases instead of skipping them.
@@ -368,6 +454,13 @@ The performance baseline is in `pj_scene3D/docs/TECHNICAL_NOTES.md` "Performance
 
 ## Known gaps
 
+- A dock split never laid out (its window never shown) saves 50/50 where its layout said 70/30:
+  `saveChildNodesState` reads the live `QSplitter::sizes()`, which do not hold the restored weights before the first
+  layout (pj_app ARCHITECTURE "Known gaps").
+- The statistics table formats numbers with six significant digits, not the Preferences float precision, and its
+  columns are sized by hand: no auto-fit, and none can be hidden.
+- The statistics window, like `XYCurveDialog`, sizes its title bar from the default `ChromeMetrics`: the plot family
+  does not receive the main window's live ones.
 - Custom dash patterns, other symbol styles, area brushes and `Fitted` curves draw approximately on `PlotRhiCanvas`
   (see "Items"); nothing in PJ4 produces them today.
 - `DatastoreCurveAdapter`'s virtual-index lookups are wrong when chunks overlap in time (sizing only).

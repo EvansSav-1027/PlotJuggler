@@ -28,12 +28,14 @@
 #include <QWidget>
 #include <algorithm>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "DiagnosticDump.h"
 #include "dataset_test_helpers.h"
 #include "pj_runtime/CatalogModel.h"
 #include "pj_runtime/DataProcessorService.h"
+#include "pj_runtime/OnDemandService.h"
 #include "pj_runtime/SessionManager.h"
 #include "support/layout_import_gui_support.h"
 #include "support/loader_test_support.h"
@@ -352,6 +354,179 @@ TEST_F(MainWindowLayoutSettleTest, ALiveRecipeRetiresTheKeptEntryForGood) {
   EXPECT_TRUE(saved.contains(R"(id="crop")")) << "only the replaced entry is retired";
 }
 
+// A <transform> multiplying `input` by 3, named `id` and writing `id`.
+QString tripleTransform(const QString& id, const QString& input) {
+  return uR"(<transform api_version="1" backend="luau" id="%1" owner_plugin="owner">
+    <input name="%2"/><output name="%1"/><params><![CDATA[{}]]></params>
+    <script><![CDATA[-- pj-script: luau
+return { id="%1", name="%1", output="same",
+  create = function(p) return { calculate = function(t, v) return v * 3 end } end }
+]]></script>
+  </transform>)"_s.arg(id, input);
+}
+
+// The ids of the <transform> elements of a layout, in document order, comma-separated.
+std::string transformIds(const QByteArray& layout) {
+  QDomDocument doc;
+  EXPECT_TRUE(static_cast<bool>(doc.setContent(layout)));
+  QStringList ids;
+  const QDomElement block = doc.documentElement().firstChildElement(u"data_processors"_s);
+  for (QDomElement entry = block.firstChildElement(u"transform"_s); !entry.isNull();
+       entry = entry.nextSiblingElement(u"transform"_s)) {
+    ids << entry.attribute(u"id"_s);
+  }
+  return ids.join(u',').toStdString();
+}
+
+// A transform the load could not restore is saved where a save of it live would put it, by key with producers first,
+// not after the live ones: save, load and save writes the same order whichever transforms restored.
+TEST_F(MainWindowLayoutSettleTest, AKeptTransformIsSavedInItsPlaceAmongTheLiveOnes) {
+  const PJ::DatasetId dataset = pj_test::createDataset(appSession(), "order.csv", /*own_time_domain=*/true);
+  ASSERT_NE(dataset, 0u);
+  ASSERT_NE(pj_test::addScalarTopic(appSession(), dataset, "/cosine", 1'000, 2'000), 0u);
+  appSession().catalogModel().rebuildFromDatastore();
+  // As a save writes them all live: a_sine and b_cosine by key, a_twice after b_cosine, whose output it reads.
+  const std::string saved_order = "a_sine,b_cosine,a_twice";
+  QDomDocument doc = fake::buildGenericCurveLayoutDoc(QStringLiteral("/cosine"));
+  QDomDocument processors;
+  ASSERT_TRUE(
+      static_cast<bool>(processors.setContent(
+          u"<data_processors>"_s + tripleTransform(u"a_sine"_s, u"/sine"_s) +
+          tripleTransform(u"b_cosine"_s, u"/cosine"_s) + tripleTransform(u"a_twice"_s, u"b_cosine"_s) +
+          u"</data_processors>"_s)));
+  doc.documentElement().appendChild(doc.importNode(processors.documentElement(), true));
+  const QString layout_path = project_dir_->filePath(QStringLiteral("kept-order.pj4.xml"));
+  ASSERT_TRUE(fake::writeLayoutFile(layout_path, doc));
+  ASSERT_EQ(transformIds(readFile(layout_path)), saved_order);
+
+  Peer::loadLayout(window(), layout_path, /*interactive=*/false);
+  flushQueuedEvents();
+  const PJ::DataProcessorService& service = appSession().sessionManager().dataProcessorService();
+  ASSERT_FALSE(service.isTransformLive("owner/a_sine")) << "there is no /sine";
+  ASSERT_TRUE(service.isTransformLive("owner/b_cosine"));
+  ASSERT_TRUE(service.isTransformLive("owner/a_twice"));
+
+  EXPECT_EQ(transformIds(savedLayout(window(), project_dir_->path())), saved_order);
+}
+
+// The <data_processors> entries of a layout, in document order, as `<tag>:<output_name or id>`, comma-separated.
+std::string derivedEntries(const QByteArray& layout) {
+  QDomDocument doc;
+  EXPECT_TRUE(static_cast<bool>(doc.setContent(layout)));
+  QStringList entries;
+  const QDomElement block = doc.documentElement().firstChildElement(u"data_processors"_s);
+  for (QDomElement entry = block.firstChildElement(); !entry.isNull(); entry = entry.nextSiblingElement()) {
+    entries << entry.tagName() + u':' + entry.attribute(entry.tagName() == u"processor"_s ? u"output_name"_s : u"id"_s);
+  }
+  return entries.join(u',').toStdString();
+}
+
+// A filter and an on-demand recipe the load could not restore are saved where a save of them live would put them, among
+// the live ones of their kind, not after every live entry.
+TEST_F(MainWindowLayoutSettleTest, AKeptFilterAndOnDemandRecipeAreSavedInTheirPlace) {
+  const PJ::DatasetId dataset = pj_test::createDataset(appSession(), "order.csv", /*own_time_domain=*/true);
+  ASSERT_NE(dataset, 0u);
+  ASSERT_NE(pj_test::addScalarTopic(appSession(), dataset, "/cosine", 1'000, 2'000), 0u);
+  appSession().catalogModel().rebuildFromDatastore();
+  const auto filter = [](const QString& input, const QString& output) {
+    return uR"(<processor input_topic="%1" input_field="value" processor_id="absolute" output_name="%2"><![CDATA[{}]]></processor>)"_s
+        .arg(input, output);
+  };
+  const auto on_demand = [](const QString& id, const QString& input) {
+    return uR"(<on_demand owner_plugin="owner" id="%1" language="luau" query_time="1"><input name="%2"/>)"
+           uR"(<output name="%1" type="kPointCloud"/><script><![CDATA[local inputs = ...
+return {}
+]]></script></on_demand>)"_s.arg(id, input);
+  };
+  // As a save writes them all live: each kind in its place, filters by output name, on-demand recipes by key.
+  const std::string saved_order =
+      "processor:a_sine_abs,processor:b_cosine_abs,on_demand:a_sine_crop,on_demand:b_cosine_crop";
+  QDomDocument doc = fake::buildGenericCurveLayoutDoc(QStringLiteral("/cosine"));
+  QDomDocument processors;
+  ASSERT_TRUE(
+      static_cast<bool>(processors.setContent(
+          u"<data_processors>"_s + filter(u"/sine"_s, u"a_sine_abs"_s) + filter(u"/cosine"_s, u"b_cosine_abs"_s) +
+          on_demand(u"a_sine_crop"_s, u"/sine"_s) + on_demand(u"b_cosine_crop"_s, u"/cosine"_s) +
+          u"</data_processors>"_s)));
+  doc.documentElement().appendChild(doc.importNode(processors.documentElement(), true));
+  const QString layout_path = project_dir_->filePath(QStringLiteral("kept-kinds-order.pj4.xml"));
+  ASSERT_TRUE(fake::writeLayoutFile(layout_path, doc));
+  ASSERT_EQ(derivedEntries(readFile(layout_path)), saved_order);
+
+  Peer::loadLayout(window(), layout_path, /*interactive=*/false);
+  flushQueuedEvents();
+  PJ::SessionManager& session = appSession().sessionManager();
+  ASSERT_EQ(session.dataProcessorService().recipes().size(), 1u) << "there is no /sine";
+  ASSERT_EQ(session.onDemandService().graph().find("owner/a_sine_crop"), nullptr) << "there is no /sine";
+  ASSERT_NE(session.onDemandService().graph().find("owner/b_cosine_crop"), nullptr);
+
+  EXPECT_EQ(derivedEntries(savedLayout(window(), project_dir_->path())), saved_order);
+}
+
+// Filters are saved by output name as std::string, by UTF-8 bytes: "\uFF21" (EF BC A1) before "\U0001F600"
+// (F0 9F 98 80), although UTF-16 puts the emoji's surrogate (D83D) first. A kept filter lands there too.
+TEST_F(MainWindowLayoutSettleTest, AKeptFilterIsPlacedByTheUtf8BytesOfItsName) {
+  const PJ::DatasetId dataset = pj_test::createDataset(appSession(), "names.csv", /*own_time_domain=*/true);
+  ASSERT_NE(dataset, 0u);
+  ASSERT_NE(pj_test::addScalarTopic(appSession(), dataset, "/cosine", 1'000, 2'000), 0u);
+  appSession().catalogModel().rebuildFromDatastore();
+  const std::string emoji = "\xF0\x9F\x98\x80";
+  const std::string fullwidth = "\xEF\xBC\xA1";
+  const auto filter = [](const QString& input, const std::string& output) {
+    return uR"(<processor input_topic="%1" input_field="value" processor_id="absolute" output_name="%2"><![CDATA[{}]]></processor>)"_s
+        .arg(input, QString::fromStdString(output));
+  };
+  QDomDocument doc = fake::buildGenericCurveLayoutDoc(QStringLiteral("/cosine"));
+  QDomDocument processors;
+  ASSERT_TRUE(
+      static_cast<bool>(processors.setContent(
+          u"<data_processors>"_s + filter(u"/sine"_s, fullwidth) + filter(u"/cosine"_s, emoji) +
+          u"</data_processors>"_s)));
+  doc.documentElement().appendChild(doc.importNode(processors.documentElement(), true));
+  const QString layout_path = project_dir_->filePath(QStringLiteral("kept-names.pj4.xml"));
+  ASSERT_TRUE(fake::writeLayoutFile(layout_path, doc));
+
+  Peer::loadLayout(window(), layout_path, /*interactive=*/false);
+  flushQueuedEvents();
+  ASSERT_EQ(appSession().sessionManager().dataProcessorService().recipes().size(), 1u) << "there is no /sine";
+
+  EXPECT_EQ(
+      derivedEntries(savedLayout(window(), project_dir_->path())), "processor:" + fullwidth + ",processor:" + emoji);
+}
+
+// An on-demand recipe's topic is "<owner>/<id>/<output>": a kept one sharing only the bare output name with a live one
+// writes another topic, so it is saved.
+TEST_F(MainWindowLayoutSettleTest, AKeptOnDemandRecipeSharingOnlyTheOutputNameIsSaved) {
+  const PJ::DatasetId dataset = pj_test::createDataset(appSession(), "crops.csv", /*own_time_domain=*/true);
+  ASSERT_NE(dataset, 0u);
+  ASSERT_NE(pj_test::addScalarTopic(appSession(), dataset, "/cosine", 1'000, 2'000), 0u);
+  appSession().catalogModel().rebuildFromDatastore();
+  const auto on_demand = [](const QString& id, const QString& input) {
+    return uR"(<on_demand owner_plugin="owner" id="%1" language="luau" query_time="1"><input name="%2"/>)"
+           uR"(<output name="cropped" type="kPointCloud"/><script><![CDATA[local inputs = ...
+return {}
+]]></script></on_demand>)"_s.arg(id, input);
+  };
+  QDomDocument doc = fake::buildGenericCurveLayoutDoc(QStringLiteral("/cosine"));
+  QDomDocument processors;
+  ASSERT_TRUE(
+      static_cast<bool>(processors.setContent(
+          u"<data_processors>"_s + on_demand(u"a_sine_crop"_s, u"/sine"_s) +
+          on_demand(u"b_cosine_crop"_s, u"/cosine"_s) + u"</data_processors>"_s)));
+  doc.documentElement().appendChild(doc.importNode(processors.documentElement(), true));
+  const QString layout_path = project_dir_->filePath(QStringLiteral("kept-crops.pj4.xml"));
+  ASSERT_TRUE(fake::writeLayoutFile(layout_path, doc));
+
+  Peer::loadLayout(window(), layout_path, /*interactive=*/false);
+  flushQueuedEvents();
+  PJ::SessionManager& session = appSession().sessionManager();
+  ASSERT_EQ(session.onDemandService().graph().find("owner/a_sine_crop"), nullptr) << "there is no /sine";
+  ASSERT_NE(session.onDemandService().graph().find("owner/b_cosine_crop"), nullptr);
+
+  EXPECT_EQ(
+      derivedEntries(savedLayout(window(), project_dir_->path())), "on_demand:a_sine_crop,on_demand:b_cosine_crop");
+}
+
 // A kept transform whose output name a live recipe now uses is not written back: the next load would refuse it
 // ("output topic name already in use"), and a browser apply of the file would fail whole.
 TEST_F(MainWindowLayoutSettleTest, AKeptTransformWhoseOutputIsTakenIsNotSaved) {
@@ -366,6 +541,43 @@ TEST_F(MainWindowLayoutSettleTest, AKeptTransformWhoseOutputIsTakenIsNotSaved) {
   const QByteArray saved = savedLayout(window(), project_dir_->path());
   EXPECT_EQ(saved.count("<transform "), 1) << saved.toStdString();
   EXPECT_TRUE(saved.contains(R"(owner_plugin="other")")) << saved.toStdString();
+}
+
+// A derived object the load skipped is restored once its input arrives (a stream's first message, a file loaded
+// later), with no new warning; the entries whose inputs are still missing stay kept for the next save.
+TEST_F(MainWindowLayoutSettleTest, AKeptDerivedObjectIsRestoredWhenItsInputArrives) {
+  const QString layout_path = writeDerivedInputMissingLayout(appSession(), project_dir_->path());
+  Peer::loadLayout(window(), layout_path, /*interactive=*/false);
+  flushQueuedEvents();
+  PJ::DataProcessorService& service = appSession().sessionManager().dataProcessorService();
+  ASSERT_FALSE(service.isTransformLive("owner/sine_x3"));
+  PJ::DatasetId dataset = 0;
+  for (const auto& item : appSession().catalogModel().items()) {
+    if (item.topic_name == "/cosine"_L1) {
+      dataset = item.dataset_id;
+    }
+  }
+  ASSERT_NE(dataset, 0u);
+
+  QStringList failures;
+  QObject scope;
+  QObject::connect(
+      window().diagnosticBridge(), &PJ::QtDiagnosticBridge::diagnosticReported, &scope,
+      [&failures](int, const QString&, const QString& id, const QString& message) {
+        if (id.endsWith(u"-restore-failed"_s)) {
+          failures.push_back(id + u": "_s + message);
+        }
+      });
+  ASSERT_NE(pj_test::addScalarTopic(appSession(), dataset, "/sine", 1'000, 2'000), 0u);
+  flushQueuedEvents();
+
+  EXPECT_TRUE(service.isTransformLive("owner/sine_x3"));
+  EXPECT_TRUE(failures.isEmpty()) << failures.join(u"\n").toStdString();
+  const QByteArray saved = savedLayout(window(), project_dir_->path());
+  EXPECT_EQ(saved.count("<transform "), 1) << "the live transform, not a kept copy too: " << saved.toStdString();
+  // The filter reads /sine's unnamed column, which the new topic does not have; the recipe reads another dataset.
+  EXPECT_TRUE(saved.contains(R"(output_name="sine[Absolute]")")) << "still waiting: " << saved.toStdString();
+  EXPECT_TRUE(saved.contains(R"(id="crop")")) << "still waiting: " << saved.toStdString();
 }
 
 // Removing every dataset, through Remove all or by trashing the last catalog row, forgets the kept entries.

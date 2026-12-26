@@ -9,6 +9,9 @@
 #include <vector>
 
 #include "pj_datastore/engine.hpp"
+#include "pj_datastore/topic_storage.hpp"
+#include "pj_datastore/writer.hpp"
+#include "pj_runtime/DataProcessorService.h"
 #include "pj_runtime/SessionManager.h"
 
 namespace PJ::test {
@@ -452,6 +455,84 @@ TEST_F(SessionManagerIngestCancelTest, InvalidTokensIgnored) {
 
   EXPECT_FALSE(result);
   EXPECT_FALSE(manager_.hasActiveIngests());
+}
+
+// The end of a stream writes the rows a join = "hold" transform held back for the stream's other inputs, and announces
+// that output once, as data that is no longer live.
+TEST_F(SessionManagerIngestCancelTest, StreamEndAnnouncesTheRowsAHoldJoinHeldBack) {
+  constexpr Timestamp kSec = 1'000'000'000LL;
+  const DatasetId ds = makeDataset("stream");
+  DataWriter writer = manager_.dataEngine().createWriter();
+  const auto fast = *writer.registerScalarSeries(ds, "fast", NumericType::kFloat64);
+  const auto slow = *writer.registerScalarSeries(ds, "slow", NumericType::kFloat64);
+  for (int i = 0; i < 4; ++i) {
+    writer.appendScalar(fast, i * kSec, static_cast<double>(i));
+  }
+  writer.appendScalar(slow, kSec / 2, 100.0);
+  manager_.dataEngine().commitChunks(writer.flushAll());
+  DataProcessorService& service = manager_.dataProcessorService();
+  (void)service.setDatasetLive(ds, true);
+  const auto rec = service.upsertTransform(
+      "owner", "sum", {"fast", "slow"}, {"held"},
+      "-- pj-script: luau\nreturn { id=\"sum\", join=\"hold\", create = function(p) return { calculate = "
+      "function(t, a, b) return a + b end } end }",
+      "{}");
+  ASSERT_TRUE(rec.has_value()) << rec.error();
+  // 2.5 s lands 0.5 s behind the newest row: from now on the join waits 1 s for `slow`, so the row at 4 s waits.
+  writer.appendScalar(slow, 5 * kSec / 2, 200.0);
+  writer.appendScalar(fast, 4 * kSec, 4.0);
+  manager_.dataEngine().commitChunks(writer.flushAll());
+  (void)service.advanceOnCommit({fast.topic_id, slow.topic_id});
+
+  QSignalSpy ingested(&manager_, &SessionManager::samplesIngested);
+  manager_.notifyStreamEnded(ds);
+  ASSERT_EQ(ingested.count(), 1);
+  EXPECT_EQ(ingested[0][0].value<QVector<TopicId>>(), QVector<TopicId>{rec->output_topic_ids[0]});
+  EXPECT_FALSE(ingested[0][1].toBool());
+
+  manager_.notifyStreamEnded(ds);
+  EXPECT_EQ(ingested.count(), 1) << "nothing waits any more";
+}
+
+// A dataset removed while its stream was live takes the mark with it: a dataset created later under the same id (a
+// restore asks for one) is a file, and its hold joins do not wait, even after a late sample.
+TEST_F(SessionManagerIngestCancelTest, ADatasetRemovedWhileLiveLeavesNoMarkOnItsId) {
+  constexpr Timestamp kSec = 1'000'000'000LL;
+  const DatasetId ds = makeDataset("stream");
+  DataProcessorService& service = manager_.dataProcessorService();
+  (void)service.setDatasetLive(ds, true);
+  manager_.removeDataset(ds);
+
+  const auto reminted = manager_.dataEngine().createDataset(DatasetDescriptor{.source_name = "file"}, ds);
+  ASSERT_TRUE(reminted.has_value()) << reminted.error();
+  ASSERT_EQ(*reminted, ds);
+  DataWriter writer = manager_.dataEngine().createWriter();
+  const auto fast = *writer.registerScalarSeries(ds, "fast", NumericType::kFloat64);
+  const auto slow = *writer.registerScalarSeries(ds, "slow", NumericType::kFloat64);
+  for (int i = 0; i < 4; ++i) {
+    writer.appendScalar(fast, i * kSec, static_cast<double>(i));
+  }
+  writer.appendScalar(slow, kSec / 2, 100.0);
+  manager_.dataEngine().commitChunks(writer.flushAll());
+  const auto rec = service.upsertTransform(
+      "owner", "sum", {"fast", "slow"}, {"held"},
+      "-- pj-script: luau\nreturn { id=\"sum\", join=\"hold\", create = function(p) return { calculate = "
+      "function(t, a, b) return a + b end } end }",
+      "{}");
+  ASSERT_TRUE(rec.has_value()) << rec.error();
+  writer.appendScalar(slow, 5 * kSec / 2, 200.0);  // 0.5 s behind the newest row
+  writer.appendScalar(fast, 4 * kSec, 4.0);
+  manager_.dataEngine().commitChunks(writer.flushAll());
+  (void)service.advanceOnCommit({fast.topic_id, slow.topic_id});
+  ASSERT_FALSE(service.materializationPending());
+  const auto lock = manager_.dataEngine().lockEngine();
+  const TopicStorage* out = manager_.dataEngine().getTopicStorage(rec->output_topic_ids[0]);
+  ASSERT_NE(out, nullptr);
+  std::size_t rows = 0;
+  for (const TopicChunk& chunk : out->sealedChunks()) {
+    rows += chunk.stats.row_count;
+  }
+  EXPECT_EQ(rows, 4u) << "the rows at 1 s to 4 s: a live join would hold the one at 4 s";
 }
 
 }  // namespace PJ::test

@@ -7,9 +7,9 @@ description: Use when a PJ4 change is believed complete and it's time to prepare
 
 ## Overview
 
-Recorded failure modes at the finish line: shipping with a stalled recompile, misreading a pre-existing red as a regression (or vice versa), hook-dirty commits after rebases, stale docs, and acting without a go-ahead. Run the gates **in order**; each exists because skipping it has cost real time.
+Recorded failure modes at the finish line: shipping with a stalled recompile, misreading a pre-existing red as a regression (or vice versa), hook-dirty commits after rebases, stale docs, acting without a go-ahead, a fix whose test passes without it, a sibling path left without the change, a feature that forgot a concern such as undo or layout restore, and a defect the checklist pass read past. Each gate below targets one of them; Gate 6 comes last.
 
-**Gate 0 — the go-ahead.** Root `CLAUDE.md` "Commit policy" lists the actions that need the user's explicit go-ahead (PRs and issues, releases and uploads, deletions, force-pushing another's branch); it comes after the user has seen the diff. `git commit` and `git push` to your own branch need none.
+**Gate 0 — the go-ahead.** Root `AGENTS.md` "Commit policy" lists the actions that need the user's explicit go-ahead (PRs and issues, releases and uploads, deletions, force-pushing another's branch); it comes after the user has seen the diff. `git commit` and `git push` to your own branch need none.
 
 ## Gate 1 — Build proof + full tests
 
@@ -17,6 +17,26 @@ Recorded failure modes at the finish line: shipping with a stalled recompile, mi
 ./build.sh 2>&1 | tee /tmp/build.log        # then grep Building …cpp.o for your files
 ./test.sh                                    # headless; never bare ctest, it opens windows on the desktop
 ```
+
+CI lanes a PR does not trigger by path still apply: the macOS lane runs on PRs only for build and rendering paths, so for a
+change to ingest, marker rules, streams or other timing, start it by hand before the merge
+(`gh workflow run "macOS CI" --ref <branch>`). Its slower runner found a duplicate rule run the Linux lanes passed.
+
+**Sanitizers, before the PR.** A change to ingest, lifecycle (ownership, destruction order), threading or the
+datastore runs both local lanes, one at a time (compiler and version floors:
+[the GCC fallback](../../../docs/SANITIZERS.md#local-lanes-without-clang-the-gcc-fallback)). `--sanitize tsan` runs the
+whole suite after building; `PJ_BUILD_TARGET` narrows it to one test target's cases, so run it once per affected
+target:
+
+```bash
+TMPDIR=$HOME/.cache/pj-build-tmp PJ_BUILD_JOBS=8 host-job san-asan taskset -c 0-9 bash -c \
+  "./build.sh --sanitize asan && ./test.sh --sanitize asan -j4 -R '<affected suites>'"
+TMPDIR=$HOME/.cache/pj-build-tmp PJ_BUILD_JOBS=8 host-job san-tsan taskset -c 0-9 bash -c \
+  "PJ_BUILD_TARGET=<affected test target> ./build.sh --sanitize tsan"
+```
+
+Its result goes in the PR's Verification section. UI-only and docs-only changes skip it. Sanitizers stay local: never
+add them to PR CI triggers.
 
 ## Gate 2 — Red-test triage (decision procedure, not judgment)
 
@@ -34,22 +54,72 @@ Mandatory after any rebase with manual conflict resolution (rebase skips hooks);
 
 ## Gate 4 — Docs freshness
 
-Behavior, public API, ABI structs, module ownership, or user-facing semantics changed? Then the owning module's `CLAUDE.md` / `docs/` must still be true — update in this same change or ask. **Do not commit known-stale docs.**
+Root `AGENTS.md` "Documentation": the owning module's `AGENTS.md` and `docs/` still match the change, updated in it or asked about.
 
 ## Gate 5 — Diff self-review
 
 Read the full diff once, checking exactly:
 
-- [ ] No module-dependency violation (root CLAUDE.md → Architecture and Placement rules) in any `CMakeLists.txt` / `#include` change
+- [ ] No module-dependency violation (root AGENTS.md → Architecture and Placement rules) in any `CMakeLists.txt` / `#include` change
 - [ ] SPDX header on every new file
 - [ ] No `.ui` `objectName` renamed
 - [ ] No history or change-note comments ("previously", "changed from", "instead of", "NOT persisted"), no PR or phase numbers in comments and docs
 - [ ] Host stayed domain-neutral (no plugin-specific terms in `pj_app`/`pj_runtime`/`conanfile.txt`)
 - [ ] No leftover debug output, commented-out code, or scratch files
 
+### Sibling paths
+
+Most regressions here are one copy of a protocol missing a step its sibling has. For every protocol the diff touches, open each copy in the list below and decide: does it need the same change, or does this change break an assumption it makes? Answer the same question for the other store, widget family, derived engine and dialog engine, and for desktop against browser. When a change folds copies into one, update this list in the same change.
+
+| Protocol | Where its copies live |
+|---|---|
+| What happens after rows land (advance filters, marker rules, trim, TF, catalog, announce) | `StreamingSourceManager` (ingest tick, resume after pause), `FileLoader` (progress flush, load finish), `HeadlessDescriptorProviderSession`, `SessionManager` (`commitChunks`, stream end and others), the toolbox panel session built in `MainWindow` |
+| Removing data | `MainWindow`: every dataset (`removeAllDatasets`, after the question `onRemoveAllDatasetsRequested` asks for the menu's "Remove all" and the trash with everything selected), one dataset (`removeDatasetData`, through `removeDatasets` for the rows and `unload_file`, the last dataset included), one dataset's storage through `removeDatasetStorage` (`CatalogModel.h`) from `removeDatasetData`, a load's cleanup in `FileLoader` and a stream start that never launched in `StreamingSourceManager`; the datasets a merge consumes (the `datasetsMerged` handler); the stream-end paths |
+| The pause buffer | `StreamingSourceManager`'s paused stores: every creation primitive of the write hosts needs a twin there, and every removal, a merge's consumed datasets included, must drop its paused rows |
+| Layout restore | the synchronous leg (`applyRestoredLayout`), the progressive leg (`beginProgressiveLayoutRestore` to `maybeSettleProgressiveRestore`), the browser leg (`restoreBrowserChromeAndPanels`), undo and redo (`restoreHistoryState`); each load emits `layoutRestoreSettled` exactly once |
+| References that bind when data arrives | `PendingDisplayBinder` (curves) and each plot's retained intents (`PlotWidget::rememberPendingCurveIntent`, saved with the layout and staged again by the next binding rebuild) and its hidden marker scopes for datasets not loaded, the pending scene restores in `MainWindow`, a Log panel's pending topics, a Custom Widget panel's unresolved wires, a State Transitions strip's unresolved series |
+| Fan-out to widget families | the `MainWindow::forEach*` walkers, one per family: a new event or a new family is wired into each |
+| Plugin dialogs | `pj_dialog_host`'s dialog engine and panel engine |
+
+### Cross-cutting obligations
+
+A change that adds a widget kind, a user edit, a data path or user-visible state owes each concern below that it touches. Answer every row that applies with a named test, existing or new, or with a one-line reason it does not apply. A row answered "should be fine" is not answered.
+
+| Concern | Owed when the diff… | The test shows |
+|---|---|---|
+| Undo and redo | adds or changes a user edit | the edit is exactly one undo step, and undo then redo restores the state |
+| Layout save and restore | adds state a user sets, a widget kind or a derived object | save then load round-trips it; a layout from the previous release still loads; an absent attribute keeps the old default |
+| Restore legs | changes restore code | the synchronous, progressive and browser legs and undo/redo end in the same state |
+| Reload | changes how a dataset's data or derived state is built | reload gives the same state as a fresh load |
+| Remove one, Remove all | adds state tied to a dataset or a topic | removing the dataset drops it; "Remove all" leaves the app as a restart would (`pj_app/tests/support/restart_check.h`) |
+| Merge and same-name datasets | keys anything by dataset or topic name | a merge and a second dataset with the same name behave |
+| Pause and live streaming | adds a data path or a consumer of data | paused then resumed gives the same state as never paused, including a stream that ends while paused |
+| Browser build | adds UI, file access, a dialog or a blocking prompt | it is reachable in the browser build, with no nested event loop |
+| Theme | adds colours or icons | it follows a live light/dark switch and matches [ui_framework.md](../../../resources/ui_framework.md) / [visual_guidelines.md](../../../resources/visual_guidelines.md) |
+| Time | shows or computes times | clock time, the time offset and a display offset all behave |
+| MCP surface | adds a user-visible operation | the MCP route matches the UI route, or `docs/agents/ui_tasks/` says "UI only" |
+
+### Tests prove the change
+
+- Each new test enters the code the way a user does: through the production entry point, not a test-only door such as `SessionManager::commitChunks` or a private slot.
+- **A fix's test fails without the fix.** With the change committed on your branch, run `scripts/ci/fail_on_base.sh`: it puts back the base version of the modified product files, rebuilds, runs the gtest cases the diff adds, and restores the files. Only a failed assertion or a crash counts. The script fails when every new case passes on the base, when the base does not build with the new tests (write them against the base's API first, then change the API in the fix), and when a case does not run to a result on the base, a timeout included (a case that can hang gets its own deadline). Read the failures: each must fail for the reported reason. Linux CI runs it on every PR titled `fix…`. Put the script's output in the PR description. The build it leaves holds the base's objects: rebuild before running tests.
+- **Every behaviour the diff changes has a test.** List each behaviour the diff changes, the ones beside the fix included (a timeline range no longer recomputed, a signal emitted once more). Each gets a named test, or a one-line reason no test can observe it. One with neither blocks the merge.
+- Read every comment the diff adds or touches that states an assumption about another component ("whoever erases a dataset must also…"). Make it executable with a test or an assertion, or say why not.
+
+### Independent review
+
+Start it at Gate 1, so it reads while the build runs: load the `plotjuggler-pr` skill. It picks the tier, runs the
+cleanup and an independent reviewer that gets the code and nothing of yours, and weighs every finding. A pass through
+this checklist reads the diff for what the checklist lists; the reviewer reads for what it does not. Its decision
+table and the PR description's Review section go into Gate 6.
+
+### Regressions
+
+A bug found on `main` that a merged PR caused is a regression. The PR that fixes it names the PR that caused it and the gate that should have caught it, in the Regression section of its description (`plotjuggler-pr` template), and fixes that gate in the same PR (a test the suite lacked, a CI path filter, a checklist row), or says why no gate can.
+
 ## Gate 6 — Surface and ask
 
-Present: summary of the change, test results (including any pre-existing red), the diff or `git diff --stat`, and the proposed commit message:
+Present: summary of the change, test results (including any pre-existing red), the fail-on-base result for a fix, the sibling paths checked, the answered obligation rows, the `plotjuggler-pr` decision table, the diff or `git diff --stat`, and the proposed commit message:
 
 ```
 type(scope): subject          # feat|fix|chore|ci|docs|refactor|perf|test; scope = module/feature
@@ -58,6 +128,9 @@ type(scope): subject          # feat|fix|chore|ci|docs|refactor|perf|test; scope
 
 Co-Authored-By: <model attribution>
 ```
+
+The PR description follows the `plotjuggler-pr` template (its step 7): the fail-on-base output, sibling paths and
+obligation rows go in its Verification section, a regression's entry in its Regression section.
 
 Then commit and push your own branch; **stop and ask** before any Gate 0 action (opening the PR, for one).
 
@@ -70,6 +143,7 @@ Then commit and push your own branch; **stop and ask** before any Gate 0 action 
 | Squash-merge | Verify every intended commit landed: `git log --oneline <merge-commit>` |
 | Merge from `origin/main` | Grep that feature entry points still have production callers — modify/delete conflicts drop wiring while CI stays green |
 | `gh pr edit` GraphQL error | Fall back to `gh api repos/…/pulls/<n> -X PATCH -f …` |
+| PR stacked on an unmerged PR | Once the lower PR is squash-merged, the upper one is unmergeable wherever both touched the same lines, and its rebase reruns CI. To test the tree that lands, use an integration branch over PRs that each target `main` |
 
 ## Reading CI
 
@@ -79,13 +153,3 @@ Then commit and push your own branch; **stop and ask** before any Gate 0 action 
   gh api repos/PlotJuggler/PlotJuggler/actions/jobs/<job-id>/logs | tr -d '\r' | grep -n -E "error|FAILED|Error:" | head -40
   ```
 - Windows red at `conan install` with "Cannot load recipe / conanfile.py not found" after a cache HIT = **poisoned Conan cache**, not your code → invalidate the key that the `Compute Conan cache key` step of `windows-ci.yml` produces.
-
-## Rationalization table
-
-| Excuse | Reality |
-|---|---|
-| "Only one test red, probably flaky" | Run the triage procedure; "flaky" is a conclusion from a clean-`origin/main` rerun, not a guess |
-| "Failure is in a module I didn't touch" | Still triage — step 2 takes two minutes and settles it |
-| "I'll fix the docs in a follow-up PR" | Same change or an explicit question; stale docs don't ship |
-| "Skip pre-commit, CI will catch it" | CI catching it costs a full round-trip; the hook costs seconds |
-| "The user said run to completion" | Run-to-completion stops **at** the Gate 0 actions, not through them |

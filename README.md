@@ -10,7 +10,7 @@ in a single application.
 
 **[Try it in your browser](https://app.plotjuggler.io): no install, no account.** It is the same
 multi-threaded C++ application, compiled to WebAssembly and rendering with hardware acceleration
-(WebGL2), in a download under 16 MB. Your files are opened in the browser tab and stay on your machine.
+(WebGL2), in a download around 17 MB. Your files are opened in the browser tab and stay on your machine.
 Open one of the sample datasets to see it in action, or drop in your own file.
 
 <!-- Original screenshots: https://plotjuggler.io/videos/pj-scene3D-800.jpg,
@@ -120,6 +120,12 @@ To run it without installing, download
 `PlotJuggler-<version>-Windows-x64-portable.zip` instead, extract it anywhere
 and start `bin\PlotJuggler4.exe`.
 
+#### macOS (Apple Silicon)
+
+Download `PlotJuggler-<version>-macOS-arm64.dmg` from the
+[latest release](https://github.com/PlotJuggler/PlotJuggler/releases/latest),
+open it, and drag `PlotJuggler.app` into `Applications` (macOS 14+ on Apple Silicon).
+
 #### Debian and Ubuntu (apt repository)
 
 Recommended on Ubuntu 22.04+ and Debian 12+: add the apt repository once, and
@@ -141,6 +147,11 @@ chmod +x PlotJuggler-*-x86_64.AppImage
 ```
 
 It needs glibc 2.35 or newer (Ubuntu 22.04 and later, or equivalent).
+
+#### Snap
+
+See [snap packaging](packaging/snap/README.md) for build, installation and testing
+instructions.
 
 #### Conda and pixi
 

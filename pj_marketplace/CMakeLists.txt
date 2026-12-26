@@ -34,9 +34,9 @@ add_library(pj_marketplace STATIC
   src/core/StoreLease.cpp
   src/core/StoreSession.cpp
   src/core/ExtensionManager.cpp
+  src/core/InstallQueue.cpp
   src/core/PlatformUtils.cpp
   src/core/PluginCheckRunner.cpp
-  src/core/QtDiagnosticBridge.cpp
   src/core/RegistryResolver.cpp
   src/core/RegistryManager.cpp
   src/models/content_manifest.cpp
@@ -56,9 +56,9 @@ add_library(pj_marketplace STATIC
   include/pj_marketplace/store_session.hpp
   include/pj_marketplace/stored_file.hpp
   include/pj_marketplace/extension_manager.hpp
+  include/pj_marketplace/install_queue.hpp
   include/pj_marketplace/plugin_check_runner.hpp
   include/pj_marketplace/plugin_compatibility.hpp
-  include/pj_marketplace/qt_diagnostic_bridge.hpp
   include/pj_marketplace/registry_resolver.hpp
   include/pj_marketplace/registry_manager.hpp
 )
@@ -171,6 +171,7 @@ if(PJ_BUILD_TESTS)
         SOURCES
             tests/download_manager_test.cpp
             tests/content_manifest_test.cpp
+            tests/install_queue_test.cpp
             tests/artifact_store_test.cpp
             tests/registry_manager_test.cpp
             tests/registry_resolver_test.cpp

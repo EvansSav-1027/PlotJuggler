@@ -123,6 +123,7 @@ endif()
 # Depends only on pj_base, Luau and pocketfft (bandPower), never pj_datastore: the shareable unit.
 add_library(pj_scripting_core STATIC
   src/luau_engine.cpp
+  src/luau_int64.cpp
   src/marker_engine.cpp
 )
 target_include_directories(pj_scripting_core PUBLIC
@@ -174,6 +175,7 @@ set(PJ_SCRIPTING_SOURCES
   src/native/point_cloud_builder.cpp
   src/native/voxel_grid_ops.cpp
   src/native/scene_entities_ops.cpp
+  src/native/frame_transforms_ops.cpp
   src/native/image_annotations_ops.cpp
   src/native/image_ops.cpp
   src/native/depth_ops.cpp

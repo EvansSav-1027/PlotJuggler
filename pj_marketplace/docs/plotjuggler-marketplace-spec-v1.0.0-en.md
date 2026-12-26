@@ -1,10 +1,10 @@
 # PlotJuggler Marketplace — Technical Specification
 
-> The contract between the marketplace client, the registry and extension packages (sections 5, 6 and 10), and the
-> design it follows. How the client behaves today is in [ARCHITECTURE.md](./ARCHITECTURE.md); the end-user flow is in
-> [USER_MANUAL.md](./USER_MANUAL.md).
+> The contract between the marketplace client, the registry and extension packages ("Registry: Format and Hosting",
+> "Extensions: Package Structure", and "Compatibility and ABI"), and the design it follows. How the client behaves today
+> is in [ARCHITECTURE.md](./ARCHITECTURE.md); the end-user flow is in [USER_MANUAL.md](./USER_MANUAL.md).
 >
-> **Author:** Pablo Iñigo Blasco · **Stack:** C++20, Qt 6 Widgets, CMake, Conan/Pixi
+> **Author:** Pablo Iñigo Blasco · **Stack:** C++20, Qt 6 Widgets, CMake, Conan
 
 ---
 
@@ -26,8 +26,8 @@ The most interesting technical challenge is **ABI compatibility**. Historically,
 2. [Terminology](#2-terminology)
 3. [System Architecture](#3-system-architecture)
 4. [Design Decisions](#4-design-decisions)
-5. [Registry — Format and Hosting](#5-registry--format-and-hosting)
-6. [Extensions — Package Structure](#6-extensions--package-structure)
+5. [Registry: Format and Hosting](#5-registry-format-and-hosting)
+6. [Extensions: Package Structure](#6-extensions-package-structure)
 7. [Build System](#7-build-system)
 8. [CI System](#8-ci-system)
 9. [Extension Repositories](#9-extension-repositories)
@@ -71,7 +71,7 @@ These describe what an extension repository's own CI is expected to do; nothing 
 | -------------- | -------------------------- | ---------------------------------------------------------- |
 | **Build**      | Cross-platform compilation | Matrix build for Linux, Windows, and macOS                 |
 |                | Static linking             | All dependencies embedded in the artifact                  |
-|                | Dependency management      | Support for Conan (current) and Pixi (future)              |
+|                | Dependency management      | Conan (and conda/pixi source builds)                       |
 | **Packaging**  | ZIP generation             | Automatic packaging with plugin binaries and resources |
 |                | Checksums                  | Automatic SHA256 generation per artifact                   |
 |                | Versioning                 | Version extraction from git tag                            |
@@ -129,7 +129,7 @@ This architecture has an additional advantage: **any company can have their own 
 
 ### 3.3 Diagnostic propagation
 
-`ExtensionManager` exposes its lifecycle events through three channels at once: a bounded ring buffer accessible via `diagnostics()`, the `diagnosticReported(QString id, QString message, bool is_error)` Qt signal, and an optional `PJ::DiagnosticSink` (declared in `pj_base/include/pj_base/diagnostic_sink.hpp`) that is fed in addition to the other two when the host passes one to the constructor. The sink is a `std::function<void(const PJ::Diagnostic&)>` carrying a level (Info / Warning / Error), a `source` ("ExtensionManager", "PluginRegistry", ...), an optional plugin/extension `id`, a message, and a timestamp. Hosts that wire the same sink into both `ExtensionManager` and any non-marketplace component (e.g. `PJ::PluginRuntimeCatalog`) see one unified, ordered diagnostic stream they can render in a status bar, dialog, or log file. Modules in pure C++ remain Qt-free; `PJ::QtDiagnosticBridge` in `pj_marketplace` converts each event into a queued signal emission.
+`ExtensionManager` exposes its lifecycle events through three channels at once: a bounded ring buffer accessible via `diagnostics()`, the `diagnosticReported(QString id, QString message, bool is_error)` Qt signal, and an optional `PJ::DiagnosticSink` (declared in `pj_base/include/pj_base/diagnostic_sink.hpp`) that is fed in addition to the other two when the host passes one to the constructor. The sink is a `std::function<void(const PJ::Diagnostic&)>` carrying a level (Info / Warning / Error), a `source` ("ExtensionManager", "PluginRegistry", ...), an optional plugin/extension `id`, a message, and a timestamp. Hosts that wire the same sink into both `ExtensionManager` and any non-marketplace component (e.g. `PJ::PluginRuntimeCatalog`) see one unified, ordered diagnostic stream they can render in a status bar, dialog, or log file. Modules in pure C++ remain Qt-free; `PJ::QtDiagnosticBridge` in `pj_runtime` converts each event into a queued signal emission.
 
 ### 3.4 Design Principles
 
@@ -179,7 +179,7 @@ The plugin families are:
 
 ---
 
-## 5. Registry — Format and Hosting
+## 5. Registry: Format and Hosting
 
 ### 5.1 JSON Format
 
@@ -239,7 +239,7 @@ The plugin families are:
 }
 ```
 
-**What the client reads.** `id`, `name` and `version` are required: a missing or empty one rejects the whole registry. Optional: `description`, `author`, `publisher`, `website`, `repository`, `license`, `icon_url` (parsed, not shown), `entry_point` (where the user finds the extension in the app; empty means the host derives it), `category`, `tags`, `min_sdk_required`, `suggested_sdk_version`, `min_plotjuggler_version`, `platforms` and `changelog`. `version`, `min_sdk_required` and `suggested_sdk_version` are strict SemVer when present. Under `platforms`, only `url` and `checksum` are read; `checksum` is `sha256:<hex>` (the prefix and the case of the digest are not significant, and an empty checksum skips verification). `registry_version`, `last_updated`, `plugins` and `size_bytes` are ignored.
+**What the client reads.** `id`, `name` and `version` are required: a missing or empty one rejects the whole registry. Optional: `description`, `author`, `publisher`, `website`, `repository`, `license`, `icon_url` (parsed, not shown), `entry_point` (where the user finds the extension in the app; empty means the host derives it), `category`, `tags`, `min_sdk_required`, `suggested_sdk_version`, `min_plotjuggler_version`, `platforms` and `changelog`. `version` and `min_sdk_required` are validated as strict SemVer when present (`suggested_sdk_version` is optional and malformed values are ignored without blocking). Under `platforms`, only `url` and `checksum` are read; `checksum` accepts `<64-hex>` or `sha256:<64-hex>` (case-insensitive; any other prefix fails as a checksum mismatch, `"sha256:"` with an empty digest fails as malformed, and an empty checksum skips verification). `registry_version`, `last_updated`, `plugins` and `size_bytes` are ignored.
 
 **Rules the client relies on.** A semantic `(id, version)` release slot is immutable and appears once, with every platform artifact in that one record; a registry that repeats one (build metadata included) is rejected. A release is kept for a platform only while its `min_sdk_required` is strictly lower than that of every newer release shipping that platform, and an older record's `platforms` is trimmed to the ones it still serves: the client admits any release whose floor it meets, with no upper bound, so older hosts keep resolving the highest release they can run.
 
@@ -248,9 +248,10 @@ The plugin families are:
 | Category      | Value            | Description                                       |
 | ------------- | ---------------- | ------------------------------------------------- |
 | Data Loader   | `data_loader`    | Loads data from files (atomic operation)          |
-| Data Streamer | `data_stream`    | Continuous streaming at 50Hz, thread-safe         |
+| Data Streamer | `data_stream`    | Continuous live data streaming                    |
 | Parser        | `message_parser` | Conversion from byte blob to individual fields    |
 | Toolbox       | `toolbox`        | Tools with GUI (FFT, CSV export, quaternion)      |
+| Widget        | `widget`         | Custom Qt widget panel (must match host Qt build) |
 | Bundle        | `bundle`         | ZIP with multiple plugins from different families |
 
 The marketplace's filter row matches the first four values; an extension with any other category (including `bundle`) is never hidden by it.
@@ -269,7 +270,7 @@ There is no local state JSON. `ExtensionManager` rebuilds its installed cache by
 
 ---
 
-## 6. Extensions — Package Structure
+## 6. Extensions: Package Structure
 
 ### 6.1 ZIP Contents
 
@@ -304,7 +305,7 @@ A directory holding several plugin DSOs is one extension: they must agree on `id
 
 ## 7. Build System
 
-How an extension is built is outside the client's concern: it consumes the ZIP of section 6. [`pj-official-plugins`](https://github.com/PlotJuggler/pj-official-plugins) and the guides under `pj_plugins/docs/` in the [`plotjuggler_sdk`](https://github.com/PlotJuggler/plotjuggler_sdk) repository show a working CMake setup.
+How an extension is built is outside the client's concern: it consumes the ZIP described under "Extensions: Package Structure". [`pj-official-plugins`](https://github.com/PlotJuggler/pj-official-plugins) and the guides under `pj_plugins/docs/` in the [`plotjuggler_sdk`](https://github.com/PlotJuggler/plotjuggler_sdk) repository show a working CMake setup.
 
 ---
 
@@ -345,7 +346,7 @@ Automatic *post-load* rollback (restoring from backup if the freshly installed p
 
 ## 9. Extension Repositories
 
-Extension repositories own their CI and release workflow (section 8.1). The client requires only the per-platform ZIPs of section 6 and a registry record of section 5; [`pj-official-plugins`](https://github.com/PlotJuggler/pj-official-plugins) is the reference for the workflow.
+Extension repositories own their CI and release workflow ("Release Flow"). The client requires only the per-platform ZIPs ("Extensions: Package Structure") and a registry record ("Registry: Format and Hosting"); [`pj-official-plugins`](https://github.com/PlotJuggler/pj-official-plugins) is the reference for the workflow.
 
 ---
 
@@ -443,4 +444,4 @@ The marketplace is one window: a toolbar (category filter toggles, search, "Inst
 
 ## 13. Code Structure
 
-The module layout and the key headers are in `pj_marketplace/CLAUDE.md`; the components and their responsibilities are in ARCHITECTURE.md, "Components".
+The module layout and the key headers are in `pj_marketplace/AGENTS.md`; the components and their responsibilities are in ARCHITECTURE.md, "Components".

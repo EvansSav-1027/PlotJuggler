@@ -89,6 +89,7 @@ class DockWidget : public ads::CDockWidget, public IDataWidget {
   bool xmlLoadState(const QDomElement& element) override;
   void finishRestore() override;
   [[nodiscard]] QStringList unresolvedRestores() const override;
+  void discardAllDataReferences() override;
   [[nodiscard]] QString takeRefusalReason() override;
 
  public slots:
@@ -149,6 +150,8 @@ class DockWidget : public ads::CDockWidget, public IDataWidget {
   // factory and seeds it through IDataWidget::tryAcceptSeriesKeys.
   void maybeCreateStateTransitionsFromDrop(const QStringList& keys);
   void clearCurrentContent(bool delete_content);
+  // Hands the dock's name to its plot (PlotWidget::setHostName), so it follows the plot into another dock.
+  void pushNameToPlot();
   void installObjectContextMenuFilter(QWidget* root);
   void removeObjectContextMenuFilter(QWidget* root);
   void showObjectContextMenu(const QPoint& global_pos);

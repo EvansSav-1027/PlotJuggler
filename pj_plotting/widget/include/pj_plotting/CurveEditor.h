@@ -36,7 +36,7 @@ class StateTransitionsController;
 //
 // Bind with setPlot(plot) / setPlot(nullptr). The panel rebuilds its rows on the plot's curveListChanged() and
 // datasetMarkerScopesChanged(), re-checks one footer toggle on markerScopeVisibilityChanged(), and detects a destroyed
-// plot through a QObject::destroyed connection. Width and line style controls live in MainWindow's right-toolbar strip.
+// plot through a QObject::destroyed connection. Width and line style controls live beside it on the shell's plot page.
 class CurveEditor : public QWidget {
   Q_OBJECT
  public:
@@ -49,6 +49,9 @@ class CurveEditor : public QWidget {
   /// swatch: state colours are hash-derived). A non-null bind releases the plot binding and vice versa; a null releases
   /// only the strip binding.
   void setStateTransitions(StateTransitionsController* controller);
+  [[nodiscard]] StateTransitionsController* stateTransitions() const {
+    return state_controller_;
+  }
 
   [[nodiscard]] PlotWidget* plot() const noexcept {
     return plot_;
@@ -117,6 +120,7 @@ class CurveEditor : public QWidget {
   StateTransitionsController* state_controller_ = nullptr;
   QMetaObject::Connection state_series_connection_;
   QMetaObject::Connection state_destroyed_connection_;
+  QMetaObject::Connection state_names_connection_;
   // The active theme, so per-row icons render in the right ink at row creation without walking up to qApp / Theme.
   // Updated through onStylesheetChanged.
   QString current_theme_ = QStringLiteral("light");
@@ -124,6 +128,7 @@ class CurveEditor : public QWidget {
   // default matches MainWindow's first-launch icon size.
   int row_height_ = 20;
   QMetaObject::Connection curve_list_connection_;
+  QMetaObject::Connection curve_titles_connection_;
   QMetaObject::Connection curve_color_connection_;
   QMetaObject::Connection curve_visibility_connection_;
   QMetaObject::Connection marker_scopes_connection_;

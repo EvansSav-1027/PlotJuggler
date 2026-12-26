@@ -41,6 +41,9 @@ A class table:
 | `description` | no | catalogue / tooltip |
 | `version` | no | semver string |
 | `output` | no (⇒ `"double"`) | `"double"` \| `"int64"` \| `"same"` (`"mirror"` is an alias) \| `"string"`: the stored column kind; `"same"` keeps the input column's kind (a text input gives `"double"`); `"string"` stores text ("Text outputs") |
+| `join` | no (⇒ `"exact"`) | MIMO only (`LuaMimoTransform`, including 1-input multi-output/grouped-output transforms): `"exact"` \| `"hold"`: how inputs are matched to one timestamp ("MIMO"); any other string fails the transform |
+| `clock_input` | no (⇒ `0`) | `join = "hold"` only: the input whose samples the rows follow, counted as `calculate`'s arguments (`0` is `v`, `1` is `v1`); not a whole number, or past the last input, fails the transform |
+| `max_age` | no (⇒ no limit) | `join = "hold"` only: seconds; a row whose held sample is older than this before the row's time is not written; 0 or infinity is no limit, a negative number fails the transform |
 | `parameters` | no (⇒ none) | the schema array below |
 | `create` | yes | `function(params) -> instance` factory |
 
@@ -61,7 +64,7 @@ params (so `name` must match what `create(params)` reads).
 | `type` | all (⇒ `"number"`) | one of the types below; an unknown type is a class error |
 | `default` | all | typed default value; without one the key is absent from `params` |
 | `label` | all | UI label (falls back to `name`) |
-| `tooltip` | all | hover help on the label |
+| `tooltip` | all | hover help on both the label and the editor widget |
 | `min`, `max` | number/integer | bounds: a number's validator, an integer's spin range |
 | `step` | integer | spin step (ignored for a number) |
 | `decimals` | number | allowed decimals (0 to 17) |
@@ -83,9 +86,10 @@ params (so `name` must match what `create(params)` reads).
 The form binds generically through the `saveParams()`/`loadParams()` JSON seam:
 the param `name` IS the JSON key, so no per-filter `static_cast` is needed.
 
-`create(params)` always receives a table seeded with **every declared default**,
-overlaid with the caller's values (so `"{}"` still yields all defaults; malformed
-params JSON leaves the defaults). Values are scalars: numbers, booleans, strings.
+In Luau, `create(params)` always receives a table seeded with **every declared default**, overlaid with the caller's
+values (so `"{}"` still yields all defaults; malformed or non-object params JSON leaves the defaults). Values are
+scalars: numbers, booleans, strings. (Python filters decode `params_json` directly with `json.loads`, so malformed JSON
+fails `createInstance()`.)
 
 ---
 
@@ -157,6 +161,11 @@ globals are the VM's own and persist for the instance.
   is captured again after a reset.
   Do not assume `t` is wall-clock or epoch time, or that two filters on the same
   series started at the same instant.
+- `pj.time_origin` = that first sample's absolute time in nanoseconds on the dataset clock, exact: a read-only
+  `pj.int64` in Luau, an `int` in Python; `nil` / `None` in `create()` and at the module's top level. It moves with
+  `t`'s origin after a reset, so the sample's own time is always `pj.time_origin` (ns) plus `t` (s): in Luau
+  `pj.time_origin:to_number() * 1e-9 + t` seconds (`pj.int64` has no arithmetic), in Python
+  `pj.time_origin + round(t * 1e9)` nanoseconds.
 - The host rebases time on the **int64 nanosecond spine** (`raw_ns − first_sample_ns`)
   **before** the double cast, and reconstructs the absolute spine on output. This
   is mandatory: an absolute epoch timestamp in a `double` quantizes to ~256 ns
@@ -182,7 +191,7 @@ PJ3 custom Lua functions are not source-compatible. In PJ4:
 - a filter returns a value, `(t, v)`, or `nil` per input sample: there is no
   table-of-rows form;
 - a SISO filter has one input, and a MIMO class N inputs joined to one timestamp
-  (see "MIMO"); the engine node owns the join, not the script;
+  (see "MIMO"); the engine node does the join, by the policy the class declares;
 - no helper globals are injected: the script keeps its own previous-value state.
 
 ---
@@ -216,8 +225,8 @@ local Derivative = {
   parameters = {
     { name="use_custom_dt", type="boolean", default=false, label="Use fixed Δt",
       tooltip="Divide by a constant step instead of the sample interval." },
-    { name="custom_dt", type="number", default=0.01, label="Fixed Δt", unit="s",
-      min=1e-9, step=0.001, decimals=6,
+    { name="custom_dt", type="number", default=1.0, label="Fixed Δt", unit="s",
+      min=1e-9, decimals=6,
       visible_when={ param="use_custom_dt", equals=true } },
   },
 }
@@ -257,10 +266,30 @@ A class may instead be **MIMO**: it reads **N** inputs and emits **M** outputs.
 - **`calculate`** receives the primary value plus the secondary inputs as extra
   positional args: `calculate(self, t, v, v1, v2, …, vN-1)`. `t` is as above;
   `v` is input 0 (the primary), `v1..vN-1` the secondary inputs. The inputs arrive
-  **already aligned to one timestamp**: the *join* (how the secondary inputs are
-  matched to the primary's sample) is the engine node's concern, **not** the
-  script's. (Exact-timestamp join and nearest-sample-to-primary are two different
-  engine nodes; the script is agnostic to which one drives it.)
+  **already aligned to one timestamp**: the engine node does the *join* (how the
+  secondary inputs are matched to the primary's sample), by the class's `join` field.
+- **`join = "exact"`** (the default): `calculate` runs only where every input has a
+  sample at exactly the same timestamp. Right for fields of one message; inputs
+  from different messages usually share no timestamp and produce nothing.
+- **`join = "hold"`**: `calculate` runs once per sample of the clock input (input 0
+  unless `clock_input` says otherwise), with every other input at its newest sample at
+  or before that time. No row is written until every other input has had a sample.
+  Right for inputs at different rates (a slow status beside a fast signal). While the
+  inputs are streaming, a row uses each other input's newest sample at once. When a
+  sample arrives after rows it should have changed, the transform is reset and
+  replayed once (its state starts over), and from then a row waits for that input up
+  to twice the delay seen; the rows still waiting are written when the stream ends,
+  and rows that wait longer than the streaming buffer are lost. An input that goes
+  quiet (a latched topic, one published only on change) does not stop the output. A
+  loaded file has no wait. A nearest-sample join is not offered: a row would depend
+  on a sample that arrives after it.
+- **`clock_input`** and **`max_age`** (hold only): `clock_input = 1` makes the rows
+  follow `v1` (`t` is then `v1`'s time and `v` is held), and `max_age = 0.5` leaves
+  out a row whose held sample is more than half a second older than it (0, or
+  `math.huge`, is no limit).
+- Only a string under `join` is the setting: a class that keeps a number or a
+  function under that name joins on `"exact"`. Only numbers under `clock_input` and
+  `max_age` are settings, read only by a hold join.
 - **Returns M numbers** (M strings for a text class) as a Luau multi-return: `return out0, out1, …, outM-1`. They
   map **positionally** to the M output topics declared at install time. Returning
   `nil` (or nothing) as the first result **suppresses** the row (nothing emitted).
@@ -305,16 +334,19 @@ class T:
 ```
 
 - **Same contracts as Luau.** The instance contract and the time/value contract
-  hold unchanged: `time` is seconds since the first sample, a number is emitted at the
+  hold unchanged: `time` is seconds since the first sample (`pj.time_origin`, an `int`, is its origin), a number is
+  emitted at the
   input time, a two-element `(out_time, value)` at an explicit time, `None` suppresses, a
   runtime error fails the node (sticky).
 - **MIMO.** The secondary inputs arrive in `*args`, and `calculate` returns a tuple or list
-  of M numbers (a bare number is one output; `None` suppresses).
+  of M numbers (a bare number is one output; `None` suppresses). The join policy is the class
+  attribute `join = "hold"`, with `clock_input` and `max_age` as class attributes too.
 - **Text.** A text input arrives as a `str`. With `output = "string"`, every returned value is a `str` instead
   ("Text outputs").
-- **No parameter schema.** The engine reads only `id`, `name`, `description`, `version` and
-  `output` from the class, so a Python filter gets no generated `ParameterForm`; `create`
-  receives the params JSON as a dict.
+- **No parameter schema.** The engine reads only `id`, `name`, `description`, `version`,
+  `output`, `join`, `clock_input` and `max_age` from the class, so a Python filter gets no
+  generated `ParameterForm`; `create` receives `json.loads(params_json)` (or `{}` when
+  empty; malformed JSON fails creation).
 - **Imports.** Only `math`, `cmath` and `statistics`; any other import is refused with an
   error naming the allowed set.
 - **Limits** (`BudgetLimits`, `sandbox.h`): each `calculate()` / `reset()` runs under a

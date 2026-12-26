@@ -1,11 +1,13 @@
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Xml)
 
 add_library(pj_plotting_core STATIC
+    src/CurveStats.cpp
     src/DatastoreCurveAdapter.cpp
     src/FilteredCurveAdapter.cpp
     src/PointSeriesXY.cpp
     src/StateSeriesAdapter.cpp
     src/TrackValueSeries.cpp
+    include/pj_plotting/CurveStats.h
     include/pj_plotting/DatastoreCurveAdapter.h
     include/pj_plotting/FilteredCurveAdapter.h
     include/pj_plotting/PlotXml.h

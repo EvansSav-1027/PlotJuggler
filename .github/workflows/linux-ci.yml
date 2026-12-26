@@ -51,6 +51,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: recursive
+          # A pull request checks out its merge commit; the fail-on-base step builds against its first parent.
+          fetch-depth: 2
 
       - name: Read versions
         id: versions
@@ -216,7 +218,7 @@ jobs:
           conan_log="${RUNNER_TEMP}/pj4-conan-install.log"
           # luau: ConanCenter's Release binary is not PIC (no fPIC option); -fPIC in
           # its package_id makes Conan build it instead. Same flags as build.sh.
-          conan install . --output-folder=build --build=missing -r=plotjuggler-conan -r=conancenter \
+          conan install . --output-folder=build --build=missing -r=conancenter -r=plotjuggler-conan \
             --lockfile=conan.lock --lockfile-partial \
             -s build_type=Release -s compiler.cppstd=20 \
             -c "luau/*:tools.build:cxxflags=['-fPIC']" \
@@ -392,6 +394,13 @@ jobs:
           # One archive per call: `unzip a.zip b.zip` reads b.zip as a member name of a.zip.
           for z in "${plugins}"/*.zip; do unzip -q "$z" -d "${plugins}"; done
           python3 scripts/qa/pjqa.py regress --plugin-dir "${plugins}"
+
+      - name: Fail on base (fix pull requests)
+        # A fix's new tests must fail without it: the step puts back the base version of the product files the PR
+        # modifies, rebuilds and runs the gtest cases it adds (scripts/ci/fail_on_base.sh); the result is in the
+        # job summary. Last, since it leaves the build tree at the base.
+        if: github.event_name == 'pull_request' && startsWith(github.event.pull_request.title, 'fix')
+        run: xvfb-run -a scripts/ci/fail_on_base.sh HEAD^1 -- --skip-conan-install
 
       - name: Upload failed QA regression homes
         if: failure()

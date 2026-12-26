@@ -9,20 +9,40 @@ canvas performance baseline is in `pj_scene3D/docs/TECHNICAL_NOTES.md` "Performa
 - **Observed (profiles, no numbers kept):** re-walking the engine on every zoom or pan step was the top GUI-thread cost
   while zooming, and resolving the display offset per sample (two `DataEngine` lookups each) dominated per-curve paint
   cost.
+- **Measured (2026-12-07, i7-13700H, Release, one core, a local bench over one float64 series of 1M rows):** a full
+  window rebuild took 42 ms on the GUI thread through `SeriesCursor::forEach`, and 10.6 ms through
+  `SeriesCursor::forEachRun`, which decodes a chunk's run of rows in bulk.
 - **What the code does:** `DatastoreCurveAdapter` materializes the visible span widened by one span per side and
   re-narrows it by binary search, and caches the display offset until an invalidation. A commit that only appended in
-  order is absorbed in place.
+  order is absorbed in place. Both the rebuild and the absorb copy with `forEachRun`.
 - **Re-test:** when the adapter's read path or the engine's per-sample cost changes.
 
 ## Max zoom area on a layout restore
 
 - **Measured (2026-11-18, i7-13700H, offscreen, `UndoRedoLatencyBenchmark` in `pj_app`'s history tests, `PJ_BENCH=1`):**
-  `updateMaximumZoomArea` reads every sample of every curve (`SeriesReader::bounds`). Recomputed on every curve change,
+  `updateMaximumZoomArea` read every sample of every curve (`SeriesReader::bounds`). Recomputed on every curve change,
   a restored plot of n curves read about n(n+1) series: an undo of 16 plots of 5 curves of 100k samples took 1.74 s,
   69% of it in this recompute.
-- **What the code does:** `PlotWidget::xmlLoadState` swaps the curve set with the `curveListChanged` recompute
-  suspended, then recomputes once: 0.83 s for the same undo.
-- **Re-test:** when `bounds` stops reading every sample, or `addCurve` gains another caller that adds curves in bulk.
+  Suspending the recompute during the curve swap and recomputing once brought the same undo to 0.83 s.
+- **What the code does:** no suspension. `bounds` answers whole chunks from their statistics (pj_datastore
+  TECHNICAL_NOTES "Series bounds"), and the extent reconciles at each `addCurve` replot ("Zoom-out extent reconcile
+  key": no slower than one recompute at the end, measured on 16 plots of 5 curves).
+- **Re-test:** if a restore of many curves per plot gets slow, or `bounds` reads every sample again.
+
+## Zoom-out extent reconcile key
+
+- **Measured (2026-12-08, i7-13700H, Qt 6.12.0, offscreen, Release, a throwaway gtest; three runs each, other host jobs
+  running):** one shown plot of 8 curves of 10k samples. Building and comparing `PlotWidgetBase::zoomLimitInputs()`
+  with nothing changed costs 0.17 to 0.33 µs per replot or `maxZoomRect()` read. Following a live stream (600 ticks of
+  2 samples per curve, `notifyIngest(live)`: `resetZoom` and the replot) took a median of 572 to 586 µs per tick,
+  against 577 to 618 µs with the explicit recompute it replaced. Loading the state of a plot of 5 curves of 100k
+  samples into 16 fresh plots took 20.5 to 20.6 ms with the reconcile at each `addCurve` replot, against 20.3 to
+  20.7 ms with the recompute suspended until the end.
+- **What the code does:** compares the key at every replot and every `maxZoomRect()` read, recomputes only when it
+  moved. Hidden plots reconcile too, unlike the trackers: the key's 0.17 to 0.33 µs is about a thousandth of a tracker
+  re-sample's 190 to 310 µs on the same machine ("Tracker reconcile key"), and the recompute it guards ran at every
+  commit on hidden plots before the reconcile (reasoning, not measured: no slower now).
+- **Re-test:** if `boundingRect()` stops being cached by an adapter, since the key reads it on every replot.
 
 ## Tracker value box text
 
@@ -35,6 +55,31 @@ canvas performance baseline is in `pj_scene3D/docs/TECHNICAL_NOTES.md` "Performa
   one colour each, sized and drawn from font metrics. The same two layouts cost 1.8% and 1.6% of a core.
 - **Re-test:** if the value box needs more than one colour per row or a proportional layout: measure before going back
   to rich text.
+
+## Tracker reconcile key
+
+- **Measured (2026-12-07, i7-13700H, Qt 6.12.0, offscreen, Release, a throwaway gtest timing `beforeCanvasReplot` and
+  `redrawTrackers` with `QElapsedTimer`):** one plot of 8 curves of 10k samples, 600 ticks of 2 samples per curve.
+  Building and comparing `PlotWidget::trackerInputs()` costs 1.7 µs per replot on a hidden plot and 5.7 µs on a shown
+  one (playback of a static file: no re-sample). A re-sample of both trackers cost 190 to 310 µs, about 60 µs of it
+  the two `valuePrecision()` calls, then a fresh `QSettings` read (28 µs each), since cached (below). Following a live
+  stream, the plot already re-sampled once per tick, at the axis move; it still does. With a still view and a still
+  cursor, new samples now re-sample once per data replot where they used to leave the box stale: about 12 ms of CPU
+  per second at 60 Hz, per plot.
+- **Measured, hidden plots (same machine and harness):** a chunked file load into plots with a fixed window in a hidden
+  container of a shown window, 4 curves per plot, a non-live commit of 250 samples per topic per flush
+  (`kFileLoadFlushInterval`). Re-sampling the hidden plots at every commit took 1.65, 3.3 and 4.9 ms per commit for 10,
+  20 and 30 plots, against 0.57, 1.05 and 1.54 ms without it: about 110 µs per hidden plot per commit, 2.2 ms (13% of a
+  60 Hz frame) for 20 plots. With the skip below: 0.56, 1.04 and 1.53 ms, the cost without the reconcile.
+- **Measured, value precision (2026-12-07, same machine, Release, offscreen, a throwaway gtest: one plot of 8 curves
+  of 10k samples, 2000 `setTrackerPosition` calls, median of three):** a re-sample cost 129.7 µs while
+  `valuePrecision()` read a fresh `QSettings` (16.9 µs per read against the test's small settings file) and 111.8 µs
+  with the value cached (about 1 ns per read). `valuePrecision()` now reads the settings once per process;
+  `setValuePrecision()` is the only writer.
+- **What the code does:** compares the key at every replot, re-samples only when it moved; a plot hidden in a shown
+  window skips the comparison until `showEvent`.
+- **Re-test:** if the tracker's re-sample gets much cheaper, or if a key input becomes costly to read: the hidden-plot
+  skip may then be unnecessary.
 
 ## Canvas vertex budgets
 
@@ -50,9 +95,12 @@ canvas performance baseline is in `pj_scene3D/docs/TECHNICAL_NOTES.md` "Performa
 
 ## Upload in pieces
 
-- **Observed:** on Mesa's `anv` Vulkan driver a buffer copy recorded with an awkward size is slow, so
-  `PlotRhiCanvas` uploads its geometry through `uploadStaticBufferInPieces` (`pj_widgets/GraphicsApi.h`) instead of one
-  `uploadStaticBuffer`. Driver version and sizes were not recorded.
+- **Observed:** on Mesa 26.0.3's `anv` Vulkan driver, buffer copies whose byte count has large prime factors stall CPU
+  surface-shape search (36 ms/frame on a 50-curve plot; full numbers and driver details in
+  [`pj_scene3D/docs/TECHNICAL_NOTES.md`](../../pj_scene3D/docs/TECHNICAL_NOTES.md#measured-design-choices),
+  "Mesa anv buffer copies"), so
+  `PlotRhiCanvas` uploads its geometry through `uploadStaticBufferInPieces` (`pj_widgets/GraphicsApi.h`, 64 KiB
+  granule) instead of one `uploadStaticBuffer`.
 - **Re-test:** on a newer Mesa, with the same upload through `uploadStaticBuffer`.
 
 ## Static GPU buffers
@@ -95,11 +143,12 @@ canvas performance baseline is in `pj_scene3D/docs/TECHNICAL_NOTES.md` "Performa
   content only under `DeleteContentOnClose`, not the `DeleteOnClose` flag the docks carry, so hidden docks survive to be
   restored.
 - **`dockWidgetsMap()` is keyed by object name,** and every PJ4 dock is named "Plot", so it collapses to one entry;
-  enumeration uses `openedDockWidgets()`.
+  enumeration uses `openedDockWidgets()` or `dockArea(i)->dockWidgets()`.
 - **Focus:** ADS does not move focus to a survivor when the focused dock closes, and does not re-emit
   `focusedDockWidgetChanged` for an already-focused dock; the plot docker does both by hand.
 - **Stylesheet:** ADS 5's `FollowPalette` re-applies its built-in stylesheet on every `ApplicationPaletteChange`,
-  which a theme switch sends; the flag that keeps it off is set once, before the first `CDockManager`.
+  which a theme switch sends; `PlotDocker`'s constructor disables it via
+  `CDockManager::setConfigFlag(DisableStylesheet, true)` and clears `setStyleSheet("")`.
 - **Layout restore geometry:** during a restore the docker is not laid out at its final size (a new `PlotDocker` is
   built per tab and restored before it is shown), so `widget->width()` reports placeholder geometry that skews
   pixel-scaled splitter sizes and the splitter later pulls the split toward 50/50. `QSplitter::setSizes` stores

@@ -25,7 +25,9 @@ Pthreads:
 
 ## Build and package
 
-The exact release toolchain is pinned in `versions.env`. Scene2D video
+The exact release toolchain is pinned in `versions.env`. Both the host Qt
+(`gcc_64`) and the `wasm_multithread` kit need the **`qtshadertools`** add-on
+(`-m qtshadertools` with `aqtinstall`) for `qsb` shader verification. Scene2D video
 cross-compiles FFmpeg and dav1d at build time, which needs `meson`, GNU `make`
 and `pkg-config` on the host (`-DPJ_WASM_WITH_VIDEO=OFF` drops video and these
 requirements). Browser Python builds CPython at configure time, which needs a
@@ -122,18 +124,12 @@ plugin is described in the "WebAssembly build" section of the
 a `wasm.cmake` in its directory there, one line in `PJ_WASM_OFFICIAL_PLUGIN_DIRS`
 here, and a pin that contains it.
 
-The pin is moved by `.github/workflows/wasm-plugins-pin.yml`, daily at 05:17 UTC, one pull
-request at a time. `scripts/bump_wasm_plugins.sh` resolves the head of `pj-official-plugins`
-`main` to a full commit sha, takes the sha-256 of its codeload archive and rewrites the two pin
-lines; the PR from `bot/wasm-plugins-pin` lists the plugin commits it brings. A head that is
-not ahead of the pin is never proposed, and while a PR from that branch is open the workflow
-does nothing. A PR made with `GITHUB_TOKEN` gets no checks, so the workflow dispatches WASM CI
-on the branch and links the run in a PR comment: that run must be green before the PR is
-merged by hand. Closing the PR without merging lets the next run open one for the plugins head
-of that day. `gh workflow run wasm-plugins-pin.yml -f ref=<branch, tag or full sha>` pins
-another ref (the PR body says when it is not ahead of the pin); `scripts/bump_wasm_plugins.sh
-[<ref>]` edits the pin in a local tree. To build against a plugins checkout without changing
-the pin, configure with `-DFETCHCONTENT_SOURCE_DIR_PJ_OFFICIAL_PLUGINS=<path>`.
+The pin is moved by hand: `scripts/bump_wasm_plugins.sh [<branch, tag or full sha>]` (default
+`main`) resolves the ref of `pj-official-plugins` to a full commit sha, takes the sha-256 of its
+codeload archive and rewrites the two pin lines. The bump goes in a pull request like any other
+change, where WASM CI builds the browser app against the new plugins. To build against a plugins
+checkout without changing the pin, configure with
+`-DFETCHCONTENT_SOURCE_DIR_PJ_OFFICIAL_PLUGINS=<path>`.
 
 The packaging command refuses missing, invalid, or single-threaded build
 outputs. To prevent a mistyped `--output` from deleting unrelated data, it
@@ -193,6 +189,7 @@ build-wasm/deploy/
 │   ├── plotjuggler4.js[.br|.gz]
 │   ├── plotjuggler4.wasm[.br|.gz]
 │   ├── qtloader.js[.br|.gz]
+│   ├── python_stdlib.zip[.br|.gz]   (when PJ_WASM_WITH_PYTHON=ON, the default)
 │   ├── plotjuggler.svg[.br|.gz]   (the page icon)
 │   └── THIRD_PARTY_NOTICES.txt[.br|.gz]
 └── presets/            (with --presets: the tree, text and mesh files also as [.br|.gz])
@@ -243,13 +240,23 @@ licences:
 
 | Library | Licence | Source |
 |---|---|---|
-| Qt (Core, Gui, Widgets, Network, OpenGL, OpenGLWidgets, PrintSupport, Xml, Concurrent, Svg, SvgWidgets, UiTools, image/TLS plugins) | LGPL-3.0-only | the official prebuilt `wasm_multithread` kit, unmodified |
+| Qt (Core, Gui, Widgets, Network, OpenGL, OpenGLWidgets, PrintSupport, Xml, Concurrent, Svg, SvgWidgets, UiTools, image/TLS plugins) | LGPL-3.0-only | the official prebuilt `wasm_multithread` kit, with two backing-store flush functions overridden at link time by `pj_app/src/wasm/qt612_rhi_flush_override.cpp` when `PJ_WASM_QT_FLUSH_OVERRIDE=ON` (default; recorded in `SOURCE-OFFER.txt`) |
 | Qt's WebAssembly platform plugin (qwasm) | GPL-3.0-only or commercial (the kit's SBOM, `QWasmIntegrationPlugin`) | the same kit |
 | FFmpeg (libavcodec, libavutil, libswscale) | LGPL-2.1-or-later, built `--disable-gpl --disable-nonfree` | the SHA-256-pinned tarball of `cmake/PjWasmFfmpeg.cmake`, unmodified |
 | Qt Advanced Docking System | LGPL-2.1-or-later | PlotJuggler's fork, the `3rdparty/Qt-Advanced-Docking` submodule |
 
 Qwt (LGPL-2.1 with the Qwt exception, which addresses static linking) is in
-the offer like every other fetched dependency. The header of `THIRD_PARTY_NOTICES.txt` (written in
+the offer like every other fetched dependency.
+
+> **Linker hazard (`PJ_WASM_QT_FLUSH_OVERRIDE=ON`, default):** `pj_app/CMakeLists.txt`
+> passes `LINKER:--allow-multiple-definition` to the entire monolithic `pj_app`
+> WASM link so `qt612_rhi_flush_override.cpp` can override Qt 6.12.0's
+> `QWidgetRepaintManager::paintAndFlush` and `QBackingStoreDefaultCompositor::toTexture`.
+> That silences duplicate-symbol link errors across **every** static archive in
+> the executable — audit any newly added static archive for global symbol
+> collisions with `llvm-nm` rather than relying on a clean link.
+
+The header of `THIRD_PARTY_NOTICES.txt` (written in
 `cmake/PjWasmNotices.cmake`) states the bundle's licence, points at the GPL-3.0
 text in its Qt section, and says, as the desktop packages'
 `packaging/deb/copyright` does, that `sources/SOURCE-OFFER.txt` next to the
@@ -281,8 +288,8 @@ It takes a `git archive` of PlotJuggler 4 at `HEAD` (its vendored `3rdparty/`
 libraries included) and of the pinned Qt Advanced Docking System commit,
 downloads `qtbase`, `qtsvg` and `qttools` at `PJ_QT_VERSION` from download.qt.io,
 and archives every other library the build fetches: each `FetchContent_Declare`
-pin of `cmake/PjWasm*.cmake`, the root `CMakeLists.txt` (the SDK) and
-`3rdparty/qwt`, the CPython tarball of `PjWasmPython.cmake`, and the Abseil that
+pin of `cmake/PjWasm*.cmake`, `pj_scripting/cmake/PjPocketfft.cmake`, `pj_datastore/cmake/PjNanoarrow.cmake`,
+the root `CMakeLists.txt` (the SDK) and `3rdparty/qwt`, the CPython tarball of `PjWasmPython.cmake`, and the Abseil that
 protobuf fetches in its own build (at the `abseil-cpp-version` of the protobuf
 commit's `cmake/dependencies.cmake`, read from GitHub). It writes `SOURCE-OFFER.txt` (each
 archive with its URL, SHA-256 or commit, and how to rebuild with a modified
@@ -548,6 +555,19 @@ with `PJ_WASM_DEPLOYMENT_URL` (a published `app.plotjuggler.io` Worker) the
 Worker's index route.
 Its response checks (`tests/wasm/support/deployment_contract.js`) also run
 against Caddy with `docs/wasm/Caddyfile`, in `robot_deployment.spec.js`.
+
+### Browser test suite (`tests/wasm/`) and probe builds
+
+The Playwright suite under `tests/wasm/` includes `npm run test:smoke` (`@smoke`
+subset), `npm run test:serial` (`@serial` specs), `npm run test:package` (Node
+unit checks on packager/notices), and `npm run test:scene3d-capability`.
+The browser-Python specs skip on a build without Python; `PJ_WASM_PYTHON=1` makes them fail there instead. Some specs (`presets.spec.js`,
+`robot_deployment.spec.js`, ingress/filter probes) require a probe build
+(`build-wasm-probe/`) configured with `-DPJ_WASM_ENABLE_INGRESS_PROBE=ON` (and
+`-DPJ_WASM_SCENE3D_CAPABILITY_PROBE=ON` for the Scene3D probe, see `wasm-ci.yml`).
+Other non-plugin WASM build switches include `PJ_WASM_WITH_LUAU`,
+`PJ_WASM_WITH_COMPRESSED_POINTCLOUDS`, `PJ_WASM_WITH_MARKETPLACE`, and
+`PJ_WASM_QT_FLUSH_OVERRIDE`.
 
 ## Deterministic browser fixtures
 

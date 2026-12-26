@@ -27,6 +27,7 @@ class ExtensionCatalogService;
 class PlaybackEngine;
 class SessionManager;
 class TopicDemandTracker;
+class TransformService;
 struct StaticPluginSet;
 
 struct ObjectMergeConflict {
@@ -68,6 +69,15 @@ class AppSession : public QObject {
     return *session_manager_;
   }
 
+  // Creates the TransformService (the TF trees the 3D views read), claims the FrameTransforms ingest tap and hands it
+  // to the SessionManager for on-demand runs. Call it once, before a load or a stream starts, or their transforms are
+  // missed. Without it transformService() is null.
+  void enableTransforms();
+
+  [[nodiscard]] TransformService* transformService() const noexcept {
+    return transform_service_.get();
+  }
+
   PlaybackEngine& playbackEngine() const {
     return *playback_engine_;
   }
@@ -101,18 +111,22 @@ class AppSession : public QObject {
   // topic has data.
   bool seedPlaybackFromSession();
 
-  // FOCUSES playback on specific datasets (a toolbox bulk import, e.g. a cloud fetch): sets the range to THEIR bounds.
-  // currentTime goes to their start on the first focus and when datasets not yet focused find it outside that range;
-  // re-focusing the same growing import keeps it, clamped into the range. Unlike seedPlaybackFromSession it REPLACES
-  // the range, so a 10 s snippet shows
-  // a 10 s timeline even when older datasets span hours. Scalar series bound the range; object topics count only when
-  // the datasets have no scalar data (a 3D-only import), since latched/static objects (tf_static, stale markers) must
-  // not stretch it. Returns false when no data was found (callers fall back to seedPlaybackFromSession).
+  // After the user removed data (datasets, or curves trashed from the catalog): pauses and re-seeds. While following a
+  // stream it only recomputes the range: live-follow drives the playhead.
+  void reseedPlaybackAfterRemoval();
+
+  // FOCUSES the playhead on specific datasets (a toolbox bulk import, e.g. a cloud fetch). The range is the union of
+  // all data (recomputeRange; rebuild the catalog first). currentTime goes to the datasets' start on the first focus
+  // and when datasets not yet focused find it outside their span; re-focusing the same growing import keeps it. Scalar
+  // series bound the span; object topics count only when the datasets have no scalar data (a 3D-only import), since
+  // latched/static objects (tf_static, stale markers) predate the import. Returns false when no data was found
+  // (callers fall back to seedPlaybackFromSession).
   bool focusPlaybackOnDatasets(const std::vector<DatasetId>& datasets);
 
   // RAW absolute-ns [min,max] across a dataset's catalog-visible topics (scalar + object), nullopt when none has
   // time-bearing data. Pre-offset (the caller applies displayOffset). Shared by the Timeline bars and the range
-  // computation.
+  // computation. A dataset under refill counts with the extent it had when the refill began, unioned with what the
+  // refill has published.
   [[nodiscard]] std::optional<PJ::Range<PJ::Timestamp>> datasetRawTimeRange(PJ::DatasetId dataset_id) const;
 
   // Recomputes the playback RANGE from the offset-adjusted union of visible topics, for the live Timeline drag path
@@ -124,28 +138,33 @@ class AppSession : public QObject {
   // is not clamped to the other datasets; SessionManager::refillClosed drops it and recomputes.
   std::optional<PJ::DisplaySeconds> recomputeRange();
 
-  // Sets the active live-stream dataset (0 = none). While set AND playing, recomputeRange() scopes the range to this
-  // dataset's tip, so a far-away file dataset cannot widen range_max past the live edge and jolt the tip-pinned cursor.
-  // A followed stream joins the playhead's seeding (live-follow drives the playhead, and the shell does not re-seed on
-  // a removal while following), so removing the data seeded before it does not re-snap; a stream-only session stays
+  // Sets the followed live-stream dataset (0 = none); removing its dataset (SessionManager::datasetRemoved) sets none.
+  // The engine holds the playhead at range max exactly while a stream is followed. While set, playing or paused,
+  // recomputeRange() scopes the range to this dataset's tip, so a far-away file dataset cannot widen range_max past the
+  // live edge and jolt the tip-pinned cursor; ending the follow recomputes the range over all data. A followed stream
+  // joins the playhead's seeding (live-follow drives the playhead, so neither reseedPlaybackAfterRemoval nor an import
+  // moves it while following), so removing the data seeded before it does not re-snap; a stream-only session stays
   // unseeded.
-  void setActiveStreamingDataset(PJ::DatasetId id) {
-    active_streaming_dataset_id_ = id;
-    if (id != 0 && !seeded_datasets_.empty()) {
-      seeded_datasets_.insert(id);
-    }
-  }
+  void setActiveStreamingDataset(PJ::DatasetId id);
   [[nodiscard]] PJ::DatasetId activeStreamingDataset() const {
     return active_streaming_dataset_id_;
   }
+  // Followed and playing: the playhead stays on the stream's newest sample, so the user's scrubbing is locked and a
+  // plugin's or an agent's seek is refused (PlaybackEngine::externalSeekRefusal).
+  [[nodiscard]] bool followsLiveStream() const;
 
   // DESTRUCTIVELY merges the selected datasets into one, honoring their Source-Timeline arrangement. The anchor is the
   // dataset whose displayed start is earliest (min(raw_min - displayOffset)); its raw clock is kept and the others are
   // shifted into it by their relative display offset. The anchor's topics keep their ids (curve keys survive); the
   // others are consumed and removed from the catalog; the anchor is relabelled "<name>_merged". Object topics fold by
   // shared name, or are reparented when source-only. Not undoable. Returns the anchor's DatasetId, or 0 on a no-op
-  // (fewer than two selected datasets carry time-bearing data).
+  // (fewer than two selected datasets carry time-bearing data) or a refusal: a live stream, an object-topic conflict,
+  // or a dataset still written (anyStillWritten).
   PJ::DatasetId mergeDatasets(const std::vector<PJ::DatasetId>& selected);
+
+  // Whether a load (SessionManager::ingestActive) or a refill (SessionManager::refillOpen) still writes into one of
+  // `datasets`: a merge would consume or re-anchor a dataset its rows still arrive in.
+  [[nodiscard]] bool anyStillWritten(const std::vector<PJ::DatasetId>& datasets) const;
 
   // Shared-name conflicts (canonical object type, payload format, marker description) in the merge plan
   // mergeDatasets() would use. Pure preflight; mutates nothing.
@@ -192,6 +211,8 @@ class AppSession : public QObject {
   std::unique_ptr<PlaybackEngine> playback_engine_;
   std::unique_ptr<CatalogModel> catalog_model_;
   std::unique_ptr<TopicDemandTracker> topic_demand_tracker_;
+  // Reset first in the destructor: it holds a SessionManager& and its ingest tap captures it.
+  std::unique_ptr<TransformService> transform_service_;
   // Declared last: its ctor hits disk (scan + load) and must run after the
   // other services are alive. The destructor resets services explicitly so
   // session-owned plugin handles die before loaded plugin libraries unload.

@@ -56,6 +56,7 @@
 #include <vector>
 
 #include "FileLoader.h"
+#include "LayoutRestoreSession.h"
 #include "MainWindow.h"
 #include "PluginPlotTabsController.h"
 #include "PreferencesDialog.h"
@@ -75,6 +76,7 @@
 #include "pj_plotting/DockWidget.h"
 #include "pj_plotting/PlotDocker.h"
 #include "pj_plotting/PlotWidget.h"
+#include "pj_plotting/StateTransitionsDockWidget.h"
 #include "pj_plotting/TabbedPlotWidget.h"
 #include "pj_plugins/host_qt/widget_binding.hpp"
 #include "pj_runtime/AppSession.h"
@@ -90,6 +92,7 @@
 #include "pj_widgets/ToggleSwitch.h"
 #include "support/loader_test_support.h"
 #include "support/modal_answerer.h"
+#include "support/remove_all.h"
 #include "support/route_server.h"
 #include "ui/McpJobsDialog.h"
 
@@ -209,7 +212,11 @@ class McpTestPeer {
   }
   /// Marks a progressive layout restore as waiting for its data, as a load whose files still load leaves it.
   static void setProgressiveLayoutInFlight(MainWindow& window, bool in_flight) {
-    window.progressive_layout_in_flight_ = in_flight;
+    window.progressive_restore_ = nullptr;
+    if (in_flight) {
+      window.progressive_restore_ = std::make_shared<MainWindow::LayoutRestoreSession>(0, nullptr);
+      static_cast<void>(window.progressive_restore_->waitForData());
+    }
   }
   /// An open toolbox as far as the layout-load question counts them (no presenter behind it): remove it before
   /// anything saves or restores toolboxes.
@@ -466,6 +473,28 @@ TEST_F(McpServerTest, UnloadWithDependentSeriesRepliesOnceAfterTheUserConfirms) 
   const auto [text, error] = result(answer);
   EXPECT_FALSE(error) << text;
   EXPECT_EQ(json::parse(text, nullptr, false).value("unloaded", 0), dataset);
+}
+
+// An agent unloading the last dataset removes that dataset only, as "Remove" on its row does: a series a layout
+// restored for a file that is not loaded keeps waiting for it.
+TEST_F(McpServerTest, UnloadingTheLastDatasetKeepsASeriesWaitingForAnotherFile) {
+  PJ::AppSession& session = window_->appSession();
+  PJ::PlotDocker* docker = window_->findChild<PJ::TabbedPlotWidget*>(u"tabbedPlotWidget"_s)->currentTab();
+  ASSERT_NE(docker, nullptr);
+  PJ::DockWidget* dock = docker->plotAt(0);
+  ASSERT_NE(dock, nullptr);
+  const QPointer<PJ::StateTransitionsDockWidget> strip = pj_app_test::stripWaitingForRobotCsv(*docker, *dock);
+  ASSERT_FALSE(strip.isNull());
+  const PJ::DatasetId other = pj_test::createDataset(session, "other.csv");
+  ASSERT_NE(other, 0U);
+  ASSERT_NE(pj_test::addScalarTopic(session, other, "/speed"), 0U);
+
+  const auto [text, error] = result(call("unload_file", {{"dataset", other}}));
+  ASSERT_FALSE(error) << text;
+  ASSERT_TRUE(session.sessionManager().dataEngine().listDatasets().empty());
+  ASSERT_FALSE(strip.isNull());
+  EXPECT_EQ(strip->unresolvedRestores(), QStringList{u"/mode/value"_s})
+      << "unloading the last dataset dropped a series waiting for robot.csv";
 }
 
 TEST_F(McpServerTest, UnloadWithDependentSeriesRepliesOnceAfterTheUserCancels) {
@@ -1176,6 +1205,235 @@ TEST_F(McpServerTest, InputsThatShareNoTimestampsAreRefused) {
   })) << text;
 }
 
+// A class declaring join = "hold" needs no shared timestamp: it is refused only when its clock input (the first unless
+// it sets clock_input) ends before another begins, and a class that does not load is reported as that, not as a join
+// problem.
+TEST_F(McpServerTest, AHoldJoinClassTakesInputsThatShareNoTimestamps) {
+  ASSERT_NE(loadMock(), 0);  // samples at 100..300 ns; the stream's start at 1 s
+  const auto [started, start_error] =
+      result(call("start_stream", {{"source", "Mock Layout Stream"}, {"config", {{"topic", "live"}}}}));
+  ASSERT_FALSE(start_error) << started;
+  const auto add = [&](const char* name, const std::vector<std::string>& inputs, const std::string& join,
+                       const std::string& fields = "") {
+    return result(call(
+        "add_script_series", {{"name", name},
+                              {"inputs", inputs},
+                              {"script", "return { join = \"" + join + "\", " + fields +
+                                             " create = function() return { calculate = function(t, a, b) "
+                                             "return a + b end } end }"}}));
+  };
+  // Until the stream's first samples land the input is unknown; then the file, which ends before them, has no row.
+  std::string text;
+  EXPECT_TRUE(pumpUntil([&] {
+    const auto [answer, error] = add("early", {"mock/file_data/value", "live/value"}, "hold");
+    EXPECT_TRUE(error) << answer;
+    text = answer;
+    return answer.find("ends before another input has a sample") != std::string::npos;
+  })) << text;
+
+  // A second series of the file's own dataset, 50 ns behind it: no timestamp in common with the file's.
+  const auto [shifted, shifted_error] = result(call(
+      "add_script_series", {{"name", "shifted"},
+                            {"inputs", {"mock/file_data/value"}},
+                            {"script",
+                             "return { create = function() return { calculate = function(t, v) return t + 5e-8, v "
+                             "end } end }"}}));
+  ASSERT_FALSE(shifted_error) << shifted;
+  const json topics = json::parse(shifted, nullptr, false).value("topics", json::object());
+  ASSERT_FALSE(topics.empty() || topics.begin()->empty()) << shifted;
+  const std::vector<std::string> inputs{
+      "mock/file_data/value", topics.begin().key() + "/" + topics.begin()->front().get<std::string>()};
+
+  const auto [exact, exact_error] = add("exact", inputs, "exact");
+  EXPECT_TRUE(exact_error);
+  EXPECT_NE(exact.find("share no timestamps"), std::string::npos) << exact;
+
+  const auto [misspelt, misspelt_error] = add("misspelt", inputs, "Hold");
+  EXPECT_TRUE(misspelt_error);
+  EXPECT_NE(misspelt.find("`join` must be"), std::string::npos) << misspelt;
+  EXPECT_EQ(misspelt.find("share no timestamps"), std::string::npos) << misspelt;
+
+  const auto [held, held_error] = add("held", inputs, "hold");
+  EXPECT_FALSE(held_error) << held;
+
+  // A series 1 us behind the file starts after it ends: rows that follow it hold the file's last sample.
+  const auto [later, later_error] = result(call(
+      "add_script_series", {{"name", "later"},
+                            {"inputs", {"mock/file_data/value"}},
+                            {"script",
+                             "return { create = function() return { calculate = function(t, v) return t + 1e-6, v "
+                             "end } end }"}}));
+  ASSERT_FALSE(later_error) << later;
+  const json later_topics = json::parse(later, nullptr, false).value("topics", json::object());
+  ASSERT_FALSE(later_topics.empty() || later_topics.begin()->empty()) << later;
+  const std::vector<std::string> apart{
+      "mock/file_data/value", later_topics.begin().key() + "/" + later_topics.begin()->front().get<std::string>()};
+  const auto [file_clock, file_clock_error] = add("file_clock", apart, "hold");
+  EXPECT_TRUE(file_clock_error);
+  EXPECT_NE(file_clock.find("ends before another input has a sample"), std::string::npos) << file_clock;
+  const auto [later_clock, later_clock_error] = add("later_clock", apart, "hold", "clock_input = 1,");
+  EXPECT_FALSE(later_clock_error) << later_clock;
+  const auto [no_clock, no_clock_error] = add("no_clock", apart, "hold", "clock_input = 2,");
+  EXPECT_TRUE(no_clock_error);
+  EXPECT_NE(no_clock.find("clock input 2"), std::string::npos) << no_clock;
+}
+
+TEST_F(McpServerTest, ScriptedTfWorksThroughCreateDerivedObject) {
+  ASSERT_NE(loadMock(), 0);
+
+  // Dynamic trajectory kFrameTransforms via create_derived_object.
+  const auto [od_text, od_error] = result(call(
+      "create_derived_object", {{"name", "od_tf"},
+                                {"inputs", {"mock/file_data/value"}},
+                                {"outputs", {"tf:kFrameTransforms"}},
+                                {"body",
+                                 "return { tf = pj.tf.new():add{parent='world', child='od_drone', "
+                                 "translation={inputs['mock/file_data/value'], 0, 1}}:finish() }"}}));
+  ASSERT_FALSE(od_error) << od_text;
+
+  // Pinned /tf_static-equivalent transform via create_derived_object.
+  const auto [st_text, st_error] = result(call(
+      "create_derived_object", {{"name", "static_mount"},
+                                {"inputs", {"mock/file_data/value"}},
+                                {"outputs", {"tf:kFrameTransforms"}},
+                                {"pin_at_s", 1.0},
+                                {"body",
+                                 "return { tf = pj.tf.new():add{parent='od_drone', child='camera', "
+                                 "translation={0, 0, 0.5}, static=true}:finish() }"}}));
+  ASSERT_FALSE(st_error) << st_text;
+
+  // Both frames appear in the dataset's live TF tree (readable by scripts via pj.tf.frames()).
+  std::string last_eval;
+  const auto has_frame = [&](const std::string& frame) {
+    const auto [eval_text, eval_err] = result(call(
+        "evaluate", {{"inputs", {"mock/file_data/value"}},
+                     {"outputs", {"found:number"}},
+                     {"body",
+                      "local found = 0\n"
+                      "for _, f in ipairs(pj.tf.frames()) do if f == '" +
+                          frame + "' then found = 1 end end\nreturn { found = found }"},
+                     {"at_s", 1.0}}));
+    last_eval = eval_text;
+    if (eval_err) {
+      return false;
+    }
+    const json doc = json::parse(eval_text, nullptr, false);
+    if (!doc.contains("bundles") || !doc["bundles"].is_array() || doc["bundles"].empty()) {
+      return false;
+    }
+    const json& b = doc["bundles"][0];
+    if (!b.contains("outputs") || !b["outputs"].contains("found")) {
+      return false;
+    }
+    const json& found = b["outputs"]["found"];
+    return found.is_object() ? found.value("value", 0.0) == 1.0 : found.is_number() && found.get<double>() == 1.0;
+  };
+  ASSERT_TRUE(pumpUntil([&] { return has_frame("od_drone") && has_frame("camera"); }, 5000)) << last_eval;
+
+  // Removing both clears both frames from the TF tree.
+  const auto [rm_od, rm_od_err] = result(call("remove_derived_series", {{"name", "od_tf"}}));
+  ASSERT_FALSE(rm_od_err) << rm_od;
+  const auto [rm_st, rm_st_err] = result(call("remove_derived_series", {{"name", "static_mount"}}));
+  ASSERT_FALSE(rm_st_err) << rm_st;
+  EXPECT_FALSE(has_frame("od_drone"));
+  EXPECT_FALSE(has_frame("camera"));
+}
+
+// A frame keeps its first parent: an object claiming it under another one is told which edge the tree drops.
+TEST_F(McpServerTest, CreateDerivedObjectReportsAReparentConflict) {
+  ASSERT_NE(loadMock(), 0);
+  const auto create = [&](const std::string& name, const std::string& parent) {
+    return result(call(
+        "create_derived_object",
+        {{"name", name},
+         {"inputs", {"mock/file_data/value"}},
+         {"outputs", {"tf:kFrameTransforms"}},
+         {"pin_at_s", 1.0},
+         {"body", "return { tf = pj.tf.new():add{parent='" + parent +
+                      "', child='camera', translation={0, 0, 0.5}, static=true}:finish() }"}}));
+  };
+  const auto [first, first_error] = create("mount_a", "base_a");
+  ASSERT_FALSE(first_error) << first;
+  ASSERT_EQ(json::parse(first, nullptr, false)["bundle"]["outputs"]["tf"]["summary"].count("reparent_conflicts"), 0U)
+      << first;
+  const auto camera_parent = [&] {
+    const auto [text, error] = result(call(
+        "evaluate", {{"inputs", {"mock/file_data/value"}},
+                     {"outputs", {"n:number"}},
+                     {"body", "return { n = #pj.tf.frames() }"},
+                     {"at_s", 1.0}}));
+    const json doc = json::parse(text, nullptr, false);
+    if (error || !doc.contains("bundles") || doc["bundles"].empty()) {
+      return false;
+    }
+    const json& n = doc["bundles"][0]["outputs"]["n"];
+    return (n.is_object() ? n.value("value", 0.0) : n.is_number() ? n.get<double>() : 0.0) >= 2.0;
+  };
+  ASSERT_TRUE(pumpUntil(camera_parent, 5000)) << "the first mount never reached the TF tree";
+
+  const auto [second, second_error] = create("mount_b", "base_b");
+  ASSERT_FALSE(second_error) << second;
+  const json reply = json::parse(second, nullptr, false);
+  const json conflicts = reply["bundle"]["outputs"]["tf"]["summary"].value("reparent_conflicts", json::array());
+  ASSERT_EQ(conflicts.size(), 1U) << second;
+  EXPECT_NE(conflicts[0].get<std::string>().find("'camera' already has parent 'base_a'"), std::string::npos) << second;
+}
+
+// A finding pinned where its inputs have no sample yet makes nothing: the reply says so instead of a bare "created".
+TEST_F(McpServerTest, CreateDerivedObjectPinnedBeforeTheInputsSaysWhyNothingWasMade) {
+  ASSERT_NE(loadMock(), 0);
+  const auto [text, error] = result(call(
+      "create_derived_object", {{"name", "early_mount"},
+                                {"inputs", {"mock/file_data/value"}},
+                                {"outputs", {"tf:kFrameTransforms"}},
+                                {"pin_at_s", -5.0},
+                                {"body",
+                                 "return { tf = pj.tf.new():add{parent='world', child='camera', "
+                                 "translation={0, 0, 0.5}, static=true}:finish() }"}}));
+  ASSERT_FALSE(error) << text;
+  const json reply = json::parse(text, nullptr, false);
+  ASSERT_TRUE(reply.is_object()) << text;
+  EXPECT_FALSE(reply.contains("bundle")) << text;
+  ASSERT_TRUE(reply.contains("bundle_unavailable")) << text;
+  EXPECT_NE(reply["bundle_unavailable"].get<std::string>().find("no input sample"), std::string::npos) << text;
+}
+
+// While a stream runs, a hold join over a quiet input (one sample) reads that sample for every later row at once, as
+// an evaluate does.
+TEST_F(McpServerTest, AHoldJoinFollowsAStreamWithAQuietInputAsEvaluateDoes) {
+  const auto [started, start_error] = result(call(
+      "start_stream", {{"source", "Mock Layout Stream"}, {"config", {{"topic", "fast"}, {"quiet_topic", "quiet"}}}}));
+  ASSERT_FALSE(start_error) << started;
+  const auto count = [&](const std::string& path) {
+    const auto [read, error] = result(call("read_series", {{"paths", {path}}}));
+    return error ? 0 : json::parse(read, nullptr, false).value("stats", json::object()).value("count", 0);
+  };
+  ASSERT_TRUE(pumpUntil([&] { return count("quiet/value") == 1 && count("fast/value") >= 2; }));
+
+  const auto [added, add_error] = result(call(
+      "add_script_series", {{"name", "held"},
+                            {"inputs", {"fast/value", "quiet/value"}},
+                            {"script",
+                             "return { join = \"hold\", create = function() return { calculate = function(t, a, b) "
+                             "return a + b end } end }"}}));
+  ASSERT_FALSE(add_error) << added;
+  const json topics = json::parse(added, nullptr, false).value("topics", json::object());
+  ASSERT_FALSE(topics.empty() || topics.begin()->empty()) << added;
+  const std::string held = topics.begin().key() + "/" + topics.begin()->front().get<std::string>();
+
+  // `quiet` holds one sample, at `fast`'s first timestamp: every later row of `fast` reads it.
+  EXPECT_TRUE(pumpUntil([&] { return count(held) >= 10; })) << count(held) << " rows";
+
+  const int fast_rows = count("fast/value");
+  const auto [evaluated, evaluate_error] = result(
+      call("evaluate", {{"inputs", {"fast/value", "quiet/value"}}, {"expression", "value + v1"}, {"join", "hold"}}));
+  ASSERT_FALSE(evaluate_error) << evaluated;
+  EXPECT_GE(json::parse(evaluated, nullptr, false)["stats"].value("count", 0), fast_rows) << evaluated;
+
+  ASSERT_FALSE(result(call("stop_stream", {{"dataset", json::parse(started)["dataset_id"]}})).second);
+  EXPECT_TRUE(pumpUntil([&] { return count(held) >= fast_rows; })) << count(held) << " of " << fast_rows;
+}
+
 // A script declaring output = "string" makes a text series: listed with its field like any series, and refused by
 // the tools that read numbers, with the reason.
 TEST_F(McpServerTest, ATextSeriesIsListedAndRefusedByTheNumberReaders) {
@@ -1292,6 +1550,57 @@ TEST_F(McpServerTest, AnArgumentTheToolDoesNotTakeIsRefusedWithTheOnesItTakes) {
   const Answer shot = call("screenshot", {{"max_width", 64}});
   EXPECT_FALSE(shot.body["result"].value("isError", false)) << shot.body.dump();
   EXPECT_EQ(shot.body["result"]["content"][0].value("type", ""), "image");
+}
+
+// get_status says whether the derived series caught up with what a load wrote, and wait_for until=derived_settled
+// waits for it. A transform reading two datasets, one of them reloading, is held until the reload ends, so rows the
+// other dataset's load publishes meanwhile keep it behind.
+TEST_F(McpServerTest, GetStatusAndWaitForReportWhetherTheDerivedSeriesSettled) {
+  PJ::SessionManager& manager = window_->appSession().sessionManager();
+  PJ::DataEngine& engine = manager.dataEngine();
+  const auto settled = [this] {
+    const auto [text, error] = result(call("get_status", json::object()));
+    EXPECT_FALSE(error) << text;
+    return json::parse(text, nullptr, false).value("derived_settled", json());
+  };
+  EXPECT_EQ(settled(), json(true));
+
+  PJ::DataWriter writer(engine);
+  const auto source = [&](const std::string& name, const std::string& topic) {
+    const PJ::DatasetId dataset =
+        *engine.createDataset(PJ::DatasetDescriptor{.source_name = name, .time_domain_id = 0});
+    return std::make_pair(dataset, *writer.registerScalarSeries(dataset, topic, PJ::NumericType::kFloat64));
+  };
+  const auto [loading, slow] = source("slow.mcap", "/slow");
+  const auto [reloading, other] = source("other.mcap", "/other");
+  const auto write = [&](PJ::DatasetId dataset, const PJ::ScalarSeriesHandle& topic, int first, int last) {
+    for (int row = first; row < last; ++row) {
+      writer.appendScalar(topic, row, row);
+    }
+    (void)engine.commitChunks(writer.flushAll());
+    manager.publishDatasetRows(dataset);
+  };
+  write(loading, slow, 0, 10);
+  write(reloading, other, 0, 100);
+  const auto sum = manager.dataProcessorService().upsertTransform(
+      "mcp-test", "sum", {"/slow", "/other"}, {"sum"},
+      "-- pj-script: luau\nreturn { id = \"sum\", name = \"Sum\", create = function() return { calculate = "
+      "function(t, a, b) return a + b end } end }",
+      "{}");
+  ASSERT_TRUE(sum.has_value()) << sum.error();
+  ASSERT_TRUE(pumpUntil([&] { return manager.derivedSettled(); }));
+
+  std::optional<PJ::RefillGuard> reload(manager.beginRefill(reloading));
+  write(loading, slow, 10, 100);
+  EXPECT_EQ(settled(), json(false));
+  const auto [waited, wait_error] = result(call("wait_for", {{"until", "derived_settled"}, {"timeout_s", 0}}));
+  EXPECT_TRUE(wait_error) << waited;
+
+  reload.reset();  // rolls back: the transform replays over both datasets
+  const auto [done, done_error] = result(call("wait_for", {{"until", "derived_settled"}, {"timeout_s", 30}}));
+  EXPECT_FALSE(done_error) << done;
+  EXPECT_EQ(json::parse(done, nullptr, false).value("derived_settled", false), true) << done;
+  EXPECT_EQ(settled(), json(true));
 }
 
 // get_status says whether the main window draws: a playing session whose window is stalled reads the same otherwise.

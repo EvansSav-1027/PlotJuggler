@@ -9,7 +9,6 @@
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
-#include <QButtonGroup>
 #include <QByteArray>
 #include <QCloseEvent>
 #include <QColor>
@@ -51,7 +50,6 @@
 #include <QSettings>
 #include <QShortcut>
 #include <QShowEvent>
-#include <QSignalBlocker>
 #include <QSize>
 #include <QSizePolicy>
 #include <QSplitter>
@@ -66,6 +64,7 @@
 #include <QToolTip>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QVariant>
 #include <QWindow>
 #include <algorithm>
 #include <array>
@@ -116,12 +115,14 @@
 #include "CustomWidgetController.h"
 #include "LayoutImportBatch.h"
 #include "LayoutReplayHints.h"
+#include "LayoutRestoreSession.h"
 #include "LayoutXml.h"
 #include "PendingDisplayBinder.h"
 #include "PluginPlotTabsController.h"
 #include "PreferencesDialog.h"
 #include "PresetController.h"
 #include "RasterKeyMap.h"
+#include "RuntimeAudit.h"
 #include "SeriesProgressController.h"
 #include "SourcePromotionHost.h"
 #include "SourceTimelineController.h"
@@ -153,13 +154,12 @@
 #include "pj_runtime/FeatureCatalogHost.h"
 #include "pj_runtime/ServiceRegistration.h"
 #endif
-#include "pj_marketplace/qt_diagnostic_bridge.hpp"
 #include "pj_marketplace/registry_manager.hpp"
-#include "pj_plotting/CurveEditor.h"
 #include "pj_plotting/CurveTracker.h"
 #include "pj_plotting/DockWidget.h"
 #include "pj_plotting/FilterEditorPanel.h"
 #include "pj_plotting/PlotDocker.h"
+#include "pj_runtime/QtDiagnosticBridge.h"
 #ifdef PJ_TARGET_WASM
 #include "pj_plotting/PlotRhiCanvas.h"
 #endif
@@ -209,6 +209,7 @@
 #include "pj_runtime/ToolboxRuntimeHost.h"
 #include "pj_runtime/ToolboxTags.h"
 #include "pj_runtime/TopicDemandTracker.h"
+#include "pj_runtime/TransformService.h"
 #include "pj_runtime/UpdateChecker.h"
 #include "pj_runtime/UsageCounters.h"
 #include "pj_runtime/UsageReporter.h"
@@ -220,7 +221,6 @@
 #include "pj_scene2d_widgets/Scene2DDockWidget.h"
 #endif
 #ifdef PJ_WITH_SCENE3D
-#include "pj_runtime/TransformService.h"
 #include "pj_scene3d_widgets/FixedFrameMemory.h"
 #include "pj_scene3d_widgets/Scene3DDockWidget.h"
 #include "pj_scene3d_widgets/layout_resources.h"
@@ -229,7 +229,6 @@
 #include "pj_widgets/CoalescingTrigger.h"
 #include "pj_widgets/Dialog.h"
 #include "pj_widgets/FileDialog.h"
-#include "pj_widgets/FlowLayout.h"
 #include "pj_widgets/FrameworkTokens.h"
 #include "pj_widgets/GraphicsApi.h"
 #include "pj_widgets/IngestProgressWidget.h"
@@ -253,13 +252,16 @@
 #include "ui/DiagnosticsDialog.h"
 #include "ui/LayoutDatasetDialog.h"
 #include "ui/LeftPanel.h"
+#include "ui/LoaderChoiceDialog.h"
 #include "ui/McpJobsDialog.h"
+#include "ui/PlotConfigPanel.h"
 #ifdef PJ_WITH_SCENE2D
 #include "ui/Scene2DConfigPanel.h"
 #endif
 #ifdef PJ_WITH_SCENE3D
 #include "ui/Scene3DConfigPanel.h"
 #endif
+#include "ui/StateTransitionsConfigPanel.h"
 #include "ui/TimelineWidget.h"
 #include "ui_MainWindow.h"
 #include "ui_ToolboxBanner.h"
@@ -300,14 +302,25 @@ bool sameRecipeName(const QDomElement& a, const QDomElement& b) {
          a.attribute(u"id"_s) == b.attribute(u"id"_s) && a.attribute(u"output_name"_s) == b.attribute(u"output_name"_s);
 }
 
-// The <output> names of every `tag` entry of `block`.
+// The topic names `entry` writes: a transform's outputs as named, an on-demand recipe's as "<owner>/<id>/<output>"
+// (RecipeGraph names them under the recipe key).
+QSet<QString> outputTopics(const QDomElement& entry) {
+  const QString prefix = entry.tagName() == "on_demand"_L1
+                             ? entry.attribute(u"owner_plugin"_s) + u'/' + entry.attribute(u"id"_s) + u'/'
+                             : QString();
+  QSet<QString> names;
+  for (QDomElement out = entry.firstChildElement(u"output"_s); !out.isNull();
+       out = out.nextSiblingElement(u"output"_s)) {
+    names.insert(prefix + out.attribute(u"name"_s));
+  }
+  return names;
+}
+
+// The topic names every `tag` entry of `block` writes.
 QSet<QString> outputNames(const QDomElement& block, const QString& tag) {
   QSet<QString> names;
   for (QDomElement entry = block.firstChildElement(tag); !entry.isNull(); entry = entry.nextSiblingElement(tag)) {
-    for (QDomElement out = entry.firstChildElement(u"output"_s); !out.isNull();
-         out = out.nextSiblingElement(u"output"_s)) {
-      names.insert(out.attribute(u"name"_s));
-    }
+    names.unite(outputTopics(entry));
   }
   return names;
 }
@@ -316,27 +329,102 @@ QSet<QString> outputNames(const QDomElement& block, const QString& tag) {
 // whatever dataset holds that id now. A qualifier the saved path or source still identifies just loses its id; one
 // that only the id names was bound to a stream at load (bindStreamQualifiers), and gets back its pj-stream:// identity.
 void keepSessionFreeQualifiers(QDomElement element, const QHash<std::uint32_t, QString>& stream_identity_for_dataset) {
-  const QDomNamedNodeMap attributes = element.attributes();
-  QStringList ids;
-  for (int index = 0; index < attributes.count(); ++index) {
-    const QString name = attributes.item(index).nodeName();
-    if (name == "dataset_id"_L1 || name.endsWith("_dataset_id"_L1)) {
-      ids.push_back(name);
+  layout_xml::forEachQualifier(element, [&](const layout_xml::ElementQualifier& qualifier) {
+    if (!qualifier.dataset_id.has_value()) {
+      return;
     }
-  }
-  for (const QString& name : ids) {
-    const QString prefix = name.chopped(2);  // "<prefix>dataset_"
-    if (!element.hasAttribute(prefix + u"path"_s) && !element.hasAttribute(prefix + u"source"_s)) {
-      if (const auto stream = stream_identity_for_dataset.constFind(element.attribute(name).toUInt());
+    if (!qualifier.names_dataset) {
+      if (const auto stream = stream_identity_for_dataset.constFind(*qualifier.dataset_id);
           stream != stream_identity_for_dataset.cend()) {
-        element.setAttribute(prefix + u"path"_s, stream.value());
+        element.setAttribute(qualifier.names.path, stream.value());
       }
     }
-    element.removeAttribute(name);
-  }
+    element.removeAttribute(qualifier.names.id);
+  });
   for (QDomElement child = element.firstChildElement(); !child.isNull(); child = child.nextSiblingElement()) {
     keepSessionFreeQualifiers(child, stream_identity_for_dataset);
   }
+}
+
+// Whether a <data_processors> entry reads a topic a running stream has not sent yet: a qualifier bound to a stream at
+// load (only its id names the dataset, as keepSessionFreeQualifiers reads it) whose topic is not in `arrived`. A bound
+// qualifier that names no topic counts, since nothing tells its series from one still to come.
+bool waitsForStreamTopic(
+    const QDomElement& element, const QHash<std::uint32_t, QString>& stream_identity_for_dataset,
+    const QSet<std::pair<std::uint32_t, QString>>& arrived) {
+  bool waits = false;
+  layout_xml::forEachQualifier(element, [&](const layout_xml::ElementQualifier& qualifier) {
+    if (qualifier.dataset_id.has_value() && !qualifier.names_dataset &&
+        stream_identity_for_dataset.contains(*qualifier.dataset_id)) {
+      waits = waits || qualifier.topic.isEmpty() || !arrived.contains({*qualifier.dataset_id, qualifier.topic});
+    }
+  });
+  if (waits) {
+    return true;
+  }
+  for (QDomElement child = element.firstChildElement(); !child.isNull(); child = child.nextSiblingElement()) {
+    if (waitsForStreamTopic(child, stream_identity_for_dataset, arrived)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether a kept <data_processors> entry, bound to the running streams as the retry binds it, still names a stream by
+// its pj-stream:// identity (keepSessionFreeQualifiers): that stream does not run now, stopped or never started. A
+// stream that stopped before sending a topic shows nothing missing: started again under the same id (reopening the
+// layout), it may still send it. One started under another id, such as from the toolbar, leaves the entry waiting.
+bool namesStoppedStream(const QDomElement& element) {
+  bool names = false;
+  layout_xml::forEachQualifier(element, [&](const layout_xml::ElementQualifier& qualifier) {
+    names = names || (!qualifier.dataset_id.has_value() && isStreamIdentity(qualifier.path));
+  });
+  if (names) {
+    return true;
+  }
+  for (QDomElement child = element.firstChildElement(); !child.isNull(); child = child.nextSiblingElement()) {
+    if (namesStoppedStream(child)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The topics a source has sent data for, as waitsForStreamTopic reads them: one a stream only advertises has sent
+// nothing.
+QSet<std::pair<std::uint32_t, QString>> arrivedTopics(const CatalogModel& catalog) {
+  QSet<std::pair<std::uint32_t, QString>> arrived;
+  for (const CatalogItem& item : catalog.items()) {
+    if (!isAdvertisedTopic(item)) {
+      arrived.insert({item.dataset_id, item.topic_name});
+    }
+  }
+  return arrived;
+}
+
+// The stream topics a kept <data_processors> entry reads, appended to `out`: each qualifier that names a live stream
+// by its pj-stream:// identity (keepSessionFreeQualifiers), with that stream's dataset.
+void collectStreamInputTopics(
+    const QDomElement& element, const QHash<QString, std::uint32_t>& dataset_for_identity,
+    std::vector<std::pair<DatasetId, QString>>& out) {
+  layout_xml::forEachQualifier(element, [&](const layout_xml::ElementQualifier& qualifier) {
+    if (const auto dataset = dataset_for_identity.constFind(qualifier.path);
+        dataset != dataset_for_identity.cend() && !qualifier.topic.isEmpty()) {
+      out.emplace_back(DatasetId{dataset.value()}, qualifier.topic);
+    }
+  });
+  for (QDomElement child = element.firstChildElement(); !child.isNull(); child = child.nextSiblingElement()) {
+    collectStreamInputTopics(child, dataset_for_identity, out);
+  }
+}
+
+// `identity_for_dataset` (liveStreamRecords) the other way round, as layout_xml::bindStreamQualifiers reads it.
+QHash<QString, std::uint32_t> datasetsByIdentity(const QHash<std::uint32_t, QString>& identity_for_dataset) {
+  QHash<QString, std::uint32_t> dataset_for_identity;
+  for (auto it = identity_for_dataset.cbegin(); it != identity_for_dataset.cend(); ++it) {
+    dataset_for_identity.insert(it.value(), it.key());
+  }
+  return dataset_for_identity;
 }
 
 #ifndef PJ_TARGET_WASM
@@ -378,18 +466,6 @@ QList<QByteArray> embeddedAttachedKeys(const QObject& view) {
 
 uint32_t embeddedAttachedId(const QObject& view, const QByteArray& key) {
   return view.property(key.constData()).value<uint32_t>();
-}
-
-// Passive resync with the group's signals blocked: the Curve Width/Style groups' click handlers would refresh the
-// open preview panels.
-void checkGroupButton(QButtonGroup* group, int id) {
-  if (group == nullptr) {
-    return;
-  }
-  if (auto* btn = group->button(id)) {
-    const QSignalBlocker blocker(group);
-    btn->setChecked(true);
-  }
 }
 
 // Relative when the data lives at or beneath `layout_dir`, else absolute: a ../.. path would break when the layout
@@ -447,7 +523,6 @@ constexpr int kMaxRecentEntries = 8;
 constexpr auto kRecentLayoutsKey = "Layout/recent";
 constexpr auto kLayoutFilter = "PlotJuggler 4 Layout (*.pj4.xml)";
 // The filter pattern must match layout_xml::kLayoutExtension.
-constexpr int kMaxUndoStates = 100;
 constexpr qint64 kUndoCoalesceMs = 100;
 constexpr auto kIconSizeKey = "ui/icon_size";
 constexpr auto kIconPaddingKey = "ui/icon_padding";
@@ -549,14 +624,6 @@ QString presetStagingRoot() {
   return QDir::tempPath() + u"/pj_uploads"_s;
 #endif
 }
-
-// Layouts persist the width value, not the button, and map it back on load.
-inline constexpr std::array<std::pair<const char*, double>, 4> kWidthButtonSpecs{{
-    {"globalWidth1_0", 1.0},
-    {"globalWidth1_5", 1.5},
-    {"globalWidth2_0", 2.0},
-    {"globalWidth3_0", 3.0},
-}};
 
 // The on-demand node whose object output the catalog item `catalog_key` is; null otherwise.
 const RecipeGraph::Node* onDemandNodeOfCatalogKey(AppSession& session, const QString& catalog_key) {
@@ -735,9 +802,7 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
       theme_(std::make_unique<Theme>()) {
   browser_layout_runtime_ = std::make_unique<BrowserLayoutRuntime>();
 #ifdef PJ_WITH_SCENE3D
-  transform_service_ = std::make_unique<PJ::TransformService>(session_->sessionManager());
-  transform_service_->activateIngestTap();
-  session_->sessionManager().setTransformService(transform_service_.get());  // on-demand runs read TF here
+  session_->enableTransforms();
   fixed_frame_memory_ = std::make_unique<pj::scene3d::FixedFrameMemory>(session_->sessionManager());
 #endif
 #ifdef PJ_WITH_SCENE2D
@@ -1084,24 +1149,27 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
   connect(&session_->catalogModel(), &CatalogModel::cleared, this, [this]() { syncWidgetsToCatalog(); });
   connect(&session_->catalogModel(), &CatalogModel::itemsRemoved, this, [this](const QStringList&) {
     syncWidgetsToCatalog();
+    // Queued: the widgets subscribed after this slot prune the removed series first, or a reset's new base state
+    // would still name it.
+    QMetaObject::invokeMethod(this, [this] { forgetRemovedExemptOutputs(); }, Qt::QueuedConnection);
+  });
+  connect(&session_->catalogModel(), &CatalogModel::itemsAdded, this, [this](const std::vector<CatalogItem>&) {
+    history_exempt_outputs_.unite(historyExemptOutputs());
   });
   connect(session_.get(), &AppSession::datasetsMerged, this, [this](DatasetId anchor, QList<DatasetId> consumed) {
-#ifdef PJ_WITH_SCENE3D
-    if (transform_service_ != nullptr) {
-      for (const DatasetId id : consumed) {
-        transform_service_->invalidateDataset(id);
-      }
-      transform_service_->invalidateDataset(anchor);
-      transform_service_->ingestFrameTransformsForDataset(anchor);
-    }
-#else
-    Q_UNUSED(anchor);
-    Q_UNUSED(consumed);
-#endif
     if (browser_layout_runtime_ != nullptr) {
       std::erase_if(browser_layout_runtime_->preset_data.datasets, [anchor, &consumed](DatasetId dataset_id) {
         return dataset_id == anchor || consumed.contains(dataset_id);
       });
+    }
+    // A consumed dataset is erased as removeDatasetData erases one: its stream stops, and the rows it paused, which
+    // the resume's merge can no longer place, go now: a merge erases no dataset (no datasetRemoved), so the pause
+    // buffer would otherwise drop them only at its next reconcile.
+    if (streaming_manager_ != nullptr) {
+      for (const DatasetId id : consumed) {
+        static_cast<void>(streaming_manager_->stopDatasetAndWait(id, tr("dataset merged")));
+        streaming_manager_->removeSecondaryDataset(id);
+      }
     }
     syncWidgetsToCatalog();
     resetUndoHistory();
@@ -1118,6 +1186,7 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
       session_->sessionManager().batchEngine().refreshAll(dataset_id);
     }
   });
+  connect(ui_->curveListPanel, &CurveListPanel::clearDatasetDataRequested, this, &MainWindow::clearStreamingDatasets);
   // The "+" opens the toolbox whose manifest declares `custom_topics_editor`, like any toolbox.
   connect(ui_->curveListPanel, &CurveListPanel::createCustomTopicRequested, this, [this]() {
     if (const QString editor = session_->extensionCatalog().customTopicsEditorId(); !editor.isEmpty()) {
@@ -1202,6 +1271,11 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
   // A recipe created after a load replaces the kept entry of its identity for good, even if deleted before a save.
   connect(&session_->catalogModel(), &CatalogModel::itemsAdded, this, &MainWindow::retireReplacedKeptDerived);
   connect(&session_->sessionManager(), &SessionManager::markersChanged, this, &MainWindow::retireReplacedKeptDerived);
+  // A kept entry waits for its input as a pending curve does: catalog additions (a stream's first message, a file
+  // loaded later) retry it. So does the end of a layout load: an addition that came while it applied, a prompt open
+  // or its files still loading, found nothing kept yet or could not retry.
+  connect(&session_->catalogModel(), &CatalogModel::itemsAdded, this, &MainWindow::scheduleKeptDerivedRetry);
+  connect(this, &MainWindow::layoutRestoreSettled, this, &MainWindow::scheduleKeptDerivedRetry);
   // A node's state changes on every request, a finding's pin moves on the display axis
   // with the offsets: both only repaint, once per event-loop turn.
   connect(
@@ -1212,38 +1286,8 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
   connect(
       &session_->sessionManager(), qOverload<DatasetId>(&SessionManager::displayOffsetChanged), this,
       &MainWindow::scheduleCustomTopicsSync);
-  connect(ui_->curveListPanel, &CurveListPanel::clearAllCurvesRequested, this, [this]() {
-    if (streaming_manager_ != nullptr &&
-        (streaming_manager_->hasActiveSession() || streaming_manager_->hasPendingStart())) {
-      streaming_manager_->stopAllAndWait(tr("dataset removed"));
-      active_streaming_dataset_id_ = 0;
-      streaming_playback_seeded_ = false;
-    }
-    // Objects go before the catalog changes, so cleared() subscribers see the topics gone. Eviction stays out of
-    // clearAll(), which speculative callers use. lastLoadedSource is kept for quick reload. An all_datasets generator
-    // is bound to the session, not a dataset: removeDataset() would leave it publishing onto whatever loads next.
-    kept_derived_ = QDomDocument();
-    session_->sessionManager().batchEngine().clearAllGenerators();
-    session_->sessionManager().clearAllObjects();
-#ifdef PJ_WITH_SCENE3D
-    if (transform_service_ != nullptr) {
-      transform_service_->invalidateAll();
-    }
-#endif
-    // Objects go before the catalog, so its cleared() finds them gone and resets the 2D viewers. The catalog (no
-    // tombstone) goes before the engine erase, so widgets drop their curve adapters on cleared() before the storage
-    // goes (DataEngine::removeDataset's invalidate-first contract). Without the erase a reload would reattach to the
-    // emptied shells.
-    session_->catalogModel().clearAll(/*tombstone=*/false);
-    SessionManager& session_manager = session_->sessionManager();
-    for (const DatasetId id : session_manager.dataEngine().listDatasets()) {
-      session_manager.removeDataset(id);
-    }
-    resetUndoHistory();
-#ifdef PJ_TARGET_WASM
-    updateBrowserLayoutActions();
-#endif
-  });
+  connect(
+      ui_->curveListPanel, &CurveListPanel::clearAllCurvesRequested, this, &MainWindow::onRemoveAllDatasetsRequested);
 
   QSettings settings;
   // Read before buildGlobalToolbar() creates the buttons.
@@ -1360,35 +1404,16 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
     pending_tracker_time_ = time;
     tracker_broadcast_trigger_->request();
   });
-  Timestamp last_global_reference = session_->sessionManager().globalTimeReference();
+  // AppSession recomputes the range and shifts the playhead on a moved origin; the shell re-broadcasts the reference
+  // line and the time to its widgets.
+  const auto rebroadcast_time = [this]() {
+    broadcastReferenceLine();
+    pending_tracker_time_ = toAxisDouble(session_->playbackEngine().currentTime());
+    tracker_broadcast_trigger_->request();
+  };
+  connect(&session_->sessionManager(), qOverload<>(&SessionManager::displayOffsetChanged), this, rebroadcast_time);
   connect(
-      &session_->sessionManager(), qOverload<>(&SessionManager::displayOffsetChanged), this,
-      [this, last_global_reference]() mutable {
-        SessionManager& manager = session_->sessionManager();
-        PlaybackEngine& engine = session_->playbackEngine();
-        const Timestamp new_global_reference = manager.globalTimeReference();
-        const DisplaySeconds old_time = engine.currentTime();
-        const double frame_delta = timestampDifferenceSeconds(last_global_reference, new_global_reference);
-        last_global_reference = new_global_reference;
-        if (active_streaming_dataset_id_ != 0) {
-          if (const auto range = manager.datasetDisplayRange(active_streaming_dataset_id_); range.has_value()) {
-            engine.setRange(*range);
-          }
-        } else {
-          session_->recomputeRange();
-        }
-        engine.setCurrentTime(DisplaySeconds{old_time.value + frame_delta});
-        broadcastReferenceLine();
-        pending_tracker_time_ = toAxisDouble(engine.currentTime());
-        tracker_broadcast_trigger_->request();
-      });
-  connect(
-      &session_->sessionManager(), qOverload<DatasetId>(&SessionManager::displayOffsetChanged), this,
-      [this](DatasetId) {
-        broadcastReferenceLine();
-        pending_tracker_time_ = toAxisDouble(session_->playbackEngine().currentTime());
-        tracker_broadcast_trigger_->request();
-      });
+      &session_->sessionManager(), qOverload<DatasetId>(&SessionManager::displayOffsetChanged), this, rebroadcast_time);
 
   // timelineStrip is empty in the .ui; the bottom-panel toggle and splitter already act on it.
   auto* source_timeline = new PJ::Timeline(ui_->timelineStrip);
@@ -1403,7 +1428,7 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
     onUndoableChange(/*force_new_state=*/true);
   });
   connect(source_timeline_controller_, &SourceTimelineController::trackAdded, this, [this](DatasetId) {
-    if (applying_state_ || progressive_layout_in_flight_) {
+    if (applying_state_ || progressive_restore_ != nullptr) {
       return;
     }
     reconcileHistoryWithDataUniverse();
@@ -1445,6 +1470,27 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
   connect(
       ui_->leftPanel, &LeftPanel::streamingPauseToggled, streaming_manager_.get(),
       &StreamingSourceManager::onPauseToggled);
+  connect(ui_->leftPanel, &LeftPanel::streamingClearRequested, this, &MainWindow::onClearStreamingDataRequested);
+  // Window-scoped so it works regardless of which Sources tab is open.
+  auto* clear_streaming_shortcut = new QShortcut(QKeySequence(LeftPanel::kClearStreamingShortcut), this);
+  clear_streaming_shortcut->setContext(Qt::WindowShortcut);
+  connect(clear_streaming_shortcut, &QShortcut::activated, this, &MainWindow::onClearStreamingDataRequested);
+  // Connected after the manager's slot: the resume follows the live edge the merge left, and the audit checks the
+  // state the toggle left. A streaming pause freezes the views on the retained window, so playback that follows live
+  // pauses with it and the slider scrubs that window; following live would hold the cursor at the frozen tip. The
+  // button stays enabled with no stream running: a file's playback is left alone.
+  connect(ui_->leftPanel, &LeftPanel::streamingPauseToggled, this, [this](bool paused) {
+    PlaybackEngine& engine = session_->playbackEngine();
+    if (paused) {
+      resume_playback_after_stream_pause_ = session_->followsLiveStream();
+      if (resume_playback_after_stream_pause_) {
+        engine.pause();
+      }
+    } else if (std::exchange(resume_playback_after_stream_pause_, false) && session_->activeStreamingDataset() != 0) {
+      engine.play();
+    }
+    auditInvariants(paused ? u"pause"_s : u"resume"_s);
+  });
 
   // Wired on every platform; only the Record affordances follow isSupported().
   ui_->leftPanel->setRecordingSupported(RecordingService::isSupported());
@@ -1465,10 +1511,10 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
   connect(recording_service_.get(), &RecordingService::progress, this, &MainWindow::onRecordingProgress);
 
   const auto snap_streaming_playback_to_live_edge = [this]() -> bool {
-    if (active_streaming_dataset_id_ == 0 || session_ == nullptr) {
+    if (session_ == nullptr || session_->activeStreamingDataset() == 0) {
       return false;
     }
-    if (const auto range = session_->sessionManager().datasetDisplayRange(active_streaming_dataset_id_);
+    if (const auto range = session_->sessionManager().datasetDisplayRange(session_->activeStreamingDataset());
         range.has_value()) {
       streaming_playback_seeded_ = true;
       session_->playbackEngine().setRangeAndCurrentTime(*range, range->max);
@@ -1485,13 +1531,16 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
   // pause unlocks scrubbing within the retained window, play snaps back to the newest sample.
   connect(streaming_manager_.get(), &StreamingSourceManager::streamStarted, this, [this](DatasetId id) {
     streams_in_launch_order_.push_back(id);
-    active_streaming_dataset_id_ = id;
-    session_->setActiveStreamingDataset(id);  // scope recomputeRange to the live tip while playing
+    session_->setActiveStreamingDataset(id);  // scopes the range to the stream and holds the playhead at its tip
     streaming_playback_seeded_ = false;
     auto& engine = session_->playbackEngine();
-    engine.setHoldAtRangeMax(true);
     engine.setCurrentTime(engine.rangeMax());
-    engine.play();
+    if (streaming_manager_->isPaused()) {
+      resume_playback_after_stream_pause_ = true;  // its rows wait in the pause buffer: the resume follows live
+    } else {
+      engine.play();
+    }
+    ui_->leftPanel->setStreamingActive(true);
     refreshStreamingSeekLock();
   });
   connect(streaming_manager_.get(), &StreamingSourceManager::setupError, this, [this](const QString& message) {
@@ -1503,12 +1552,18 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
         emitDiagnostic(DiagnosticLevel::kError, "Streaming", "stream-failed", message);
         MessageBox::warning(this, tr("Streaming"), tr("The stream failed:\n\n%1").arg(message));
       });
+  // Not modal: it lands at the end of a resume, and the paused rows that did merge are already on screen.
+  connect(streaming_manager_.get(), &StreamingSourceManager::pausedRowsNotMerged, this, [this](const QString& message) {
+    emitDiagnostic(
+        DiagnosticLevel::kError, "Streaming", "pause-merge-failed",
+        tr("Some data received while paused could not be added: %1").arg(message));
+  });
   connect(
       streaming_manager_.get(), &StreamingSourceManager::streamStopped, this,
       [this, snap_streaming_playback_to_live_edge](DatasetId id, const QString& reason) {
         session_->sessionManager().notifyStreamEnded(id);
         std::erase(streams_in_launch_order_, id);
-        if (active_streaming_dataset_id_ == id) {
+        if (session_->activeStreamingDataset() == id) {
           // The last stream launched that has a live edge takes over, as a start would have handed it; with none,
           // live-follow ends, since following a stream with no data would hold a frozen cursor.
           const auto has_data = [this](DatasetId stream) {
@@ -1516,12 +1571,9 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
           };
           const auto found = std::find_if(streams_in_launch_order_.rbegin(), streams_in_launch_order_.rend(), has_data);
           const DatasetId next = found == streams_in_launch_order_.rend() ? 0 : *found;
-          active_streaming_dataset_id_ = next;
           session_->setActiveStreamingDataset(next);
           streaming_playback_seeded_ = false;
-          if (next == 0) {
-            session_->playbackEngine().setHoldAtRangeMax(false);
-          } else if (session_->playbackEngine().isPlaying()) {
+          if (next != 0 && session_->playbackEngine().isPlaying()) {
             (void)snap_streaming_playback_to_live_edge();
           }
           refreshStreamingSeekLock();
@@ -1531,9 +1583,11 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
         if (recording_service_ != nullptr && recording_service_->isRecording()) {
           recording_service_->onSourceEnded(static_cast<quint64>(id), reason);
         }
+        ui_->leftPanel->setStreamingActive(streaming_manager_->hasActiveSession());
+        auditInvariants(u"stream ended"_s);
       });
   connect(&playback, &PlaybackEngine::playingChanged, this, [this, snap_streaming_playback_to_live_edge](bool playing) {
-    if (active_streaming_dataset_id_ != 0 && playing) {
+    if (session_->activeStreamingDataset() != 0 && playing) {
       session_->playbackEngine().setHoldAtRangeMax(true);
       (void)snap_streaming_playback_to_live_edge();
     }
@@ -1541,24 +1595,22 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
   });
   // A live stream's TF history follows the ObjectStore retention window (file loads keep everything). The headroom
   // covers the two trimming on independent ticks: a TF lookup must not fail for an object still stored.
-#ifdef PJ_WITH_SCENE3D
-  if (transform_service_ != nullptr) {
+  if (TransformService* const transforms = session_->transformService(); transforms != nullptr) {
     connect(
         streaming_manager_.get(), &StreamingSourceManager::retentionWindowChanged, this,
-        [this](DatasetId id, qint64 window_ns) {
+        [transforms](DatasetId id, qint64 window_ns) {
           constexpr int kTfWindowHeadroomFactor = 2;
-          transform_service_->setLiveCacheWindow(id, std::chrono::nanoseconds(kTfWindowHeadroomFactor * window_ns));
+          transforms->setLiveCacheWindow(id, std::chrono::nanoseconds(kTfWindowHeadroomFactor * window_ns));
         });
   }
-#endif
   connect(
       &session_->sessionManager(), &SessionManager::samplesIngested, this, [this](const QVector<TopicId>&, bool live) {
         auto& engine = session_->playbackEngine();
-        if (live) {
-          if (active_streaming_dataset_id_ == 0) {
-            return;
-          }
-          if (const auto range = session_->sessionManager().datasetDisplayRange(active_streaming_dataset_id_);
+        if (live && session_->activeStreamingDataset() == 0 && !streams_in_launch_order_.empty()) {
+          return;  // streams run, none with data to follow yet
+        }
+        if (live && session_->activeStreamingDataset() != 0) {
+          if (const auto range = session_->sessionManager().datasetDisplayRange(session_->activeStreamingDataset());
               range.has_value()) {
             streaming_playback_seeded_ = true;
             if (engine.isPlaying()) {
@@ -1573,14 +1625,13 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
           return;
         }
         // File ingest grows the union of every dataset: one file's range would clamp the cursor forward to each
-        // new file's start in a multi-file load. The cursor is set on completion by seedPlaybackFromSession.
+        // new file's start in a multi-file load. The cursor is set on completion by seedPlaybackFromSession. A live
+        // ingest with no stream running does the same: a resume merging the paused rows of a stream that ended.
         session_->recomputeRange();
       });
   // The range covers only listed items, and during a load the catalog may list a commit's topics later, from a timer.
   connect(&session_->catalogModel(), &CatalogModel::itemsAdded, this, [this](const std::vector<CatalogItem>&) {
-    if (active_streaming_dataset_id_ == 0) {
-      session_->recomputeRange();
-    }
+    session_->recomputeRange();
   });
 
   refreshStreamingCombo();
@@ -1623,9 +1674,6 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
 
   file_loader_ = std::make_unique<FileLoader>(
       session_->sessionManager(), session_->extensionCatalog(), session_->catalogModel(), this);
-#ifdef PJ_WITH_SCENE3D
-  file_loader_->setTransformService(transform_service_.get());
-#endif
   file_loader_->setDiagnosticSink(diagnosticSink());
   // Injected so FileLoader does not depend on MainWindow; the window is the dialog's chrome-metrics source.
   file_loader_->setFilePicker(
@@ -1637,16 +1685,24 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
         const QString path = FileDialog::getOpenFileName(dialog_parent, caption, dir, filter, metrics_source);
         return path.isEmpty() ? QStringList{} : QStringList{path};
       });
-  file_loader_->setBatchAsker([](QWidget* dialog_parent, const QStringList& paths, auto done) {
+  file_loader_->setBatchAsker([](QWidget* dialog_parent, const QStringList& paths, const auto& extensions, auto done) {
     BatchLoadDialog::ask(
-        dialog_parent, paths, /*ask_mode=*/true, /*list_files=*/false,
+        dialog_parent, paths, extensions, /*list_files=*/false,
         [done = std::move(done)](std::optional<BatchLoadDialog::Answer> answer) {
-          done(answer.has_value() ? answer->batch : nullptr);
+          if (answer.has_value()) {
+            done(answer->batch, answer->loaders_this_session);
+          } else {
+            done(nullptr, false);
+          }
         });
   });
-  // Reload/Replace only for file-backed datasets.
+  file_loader_->setLoaderChooser(&LoaderChoiceDialog::ask);
+  // Reload/Replace only for file-backed datasets; Clear data points only for active streaming datasets.
   ui_->curveListPanel->setDatasetSourcePathResolver(
       [this](DatasetId dataset_id) { return file_loader_->sourcePathForDataset(dataset_id); });
+  ui_->curveListPanel->setDatasetStreamingPredicate([this](DatasetId dataset_id) {
+    return streaming_manager_ != nullptr && streaming_manager_->isDatasetStreaming(dataset_id);
+  });
   connect(ui_->curveListPanel, &CurveListPanel::reloadDatasetRequested, this, &MainWindow::onReloadDatasetRequested);
   connect(ui_->curveListPanel, &CurveListPanel::replaceDatasetRequested, this, &MainWindow::onReplaceDatasetRequested);
   connect(ui_->curveListPanel, &CurveListPanel::datasetInfoRequested, this, &MainWindow::onDatasetInfoRequested);
@@ -1672,7 +1728,7 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
   connect(
       file_loader_.get(), &FileLoader::sourceReplacementAboutToCommit, this,
       [this](quint64 ticket, const QString& path, DatasetId replaced_id) {
-        if (progressive_layout_in_flight_) {
+        if (progressive_restore_ != nullptr) {
           return;
         }
         // The incoming path (Replace points at another file), so the post-load rebind maps onto the replacement.
@@ -1925,13 +1981,32 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
   right_panel_stack_ = new QStackedWidget(ui_->localToolbarWidget);
   outer_layout->addWidget(right_panel_stack_, /*stretch=*/1);
 
-  plot_config_page_ = new QWidget(right_panel_stack_);
-  auto* plot_config_layout = new QVBoxLayout(plot_config_page_);
-  plot_config_layout->setSpacing(PJ::theme::space(theme::Space::None));
-  plot_config_layout->setContentsMargins(
-      PJ::theme::space(theme::Space::None), PJ::theme::space(theme::Space::None), PJ::theme::space(theme::Space::None),
-      PJ::theme::space(theme::Space::None));
-  right_panel_stack_->addWidget(plot_config_page_);
+  // Before any page connects its own chromeMetricsChanged slot, so a page's own sizing wins over this one.
+  connect(this, &MainWindow::chromeMetricsChanged, ui_->localToolbarWidget, [this](const ChromeMetrics& metrics) {
+    const int button_extent = metrics.icon_size + metrics.icon_padding;
+    for (auto* btn : ui_->localToolbarWidget->findChildren<QToolButton*>()) {
+      btn->setIconSize(QSize(metrics.icon_size, metrics.icon_size));
+      btn->setFixedSize(button_extent, button_extent);
+    }
+  });
+  plot_config_panel_ = new PlotConfigPanel(right_panel_stack_);
+  plot_config_panel_->onStylesheetChanged(theme_->currentTheme());
+  connect(this, &MainWindow::stylesheetChanged, plot_config_panel_, &PlotConfigPanel::onStylesheetChanged);
+  connect(this, &MainWindow::chromeMetricsChanged, plot_config_panel_, &PlotConfigPanel::onChromeMetricsChanged);
+  connect(plot_config_panel_, &PlotConfigPanel::curveDefaultsChosen, this, [this] {
+    syncFilterEditorPreviewDisplay();
+    syncPanelPreviewDisplay();
+  });
+  right_panel_stack_->addWidget(plot_config_panel_);
+  state_transitions_config_panel_ = new StateTransitionsConfigPanel(right_panel_stack_);
+  state_transitions_config_panel_->onStylesheetChanged(theme_->currentTheme());
+  connect(
+      this, &MainWindow::stylesheetChanged, state_transitions_config_panel_,
+      &StateTransitionsConfigPanel::onStylesheetChanged);
+  connect(
+      this, &MainWindow::chromeMetricsChanged, state_transitions_config_panel_,
+      &StateTransitionsConfigPanel::onChromeMetricsChanged);
+  right_panel_stack_->addWidget(state_transitions_config_panel_);
 
   auto make_placeholder = [this](const QString& text) {
     auto* page = new QWidget(right_panel_stack_);
@@ -1979,21 +2054,11 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
   custom_widgets_->onStylesheetChanged(theme_->currentTheme());
   connect(this, &MainWindow::stylesheetChanged, custom_widgets_, &CustomWidgetController::onStylesheetChanged);
   connect(this, &MainWindow::chromeMetricsChanged, custom_widgets_, &CustomWidgetController::onChromeMetricsChanged);
-  right_panel_stack_->setCurrentWidget(plot_config_page_);
-
-  buildLocalToolbar();
+  right_panel_stack_->setCurrentWidget(plot_config_panel_);
 
   // After the build* calls, which connect their own listeners: everything built with .ui defaults re-renders.
   emit chromeMetricsChanged(chrome_metrics_);
 
-  curve_editor_ = new CurveEditor(plot_config_page_);
-  plot_config_layout->addWidget(curve_editor_, /*stretch=*/1);
-  // Anchors the strips at the top while the editor is hidden; the editor's stretch wins while it is shown.
-  plot_config_layout->addStretch(0);
-  curve_editor_->onStylesheetChanged(theme_->currentTheme());
-  curve_editor_->onChromeMetricsChanged(chrome_metrics_);
-  connect(this, &MainWindow::stylesheetChanged, curve_editor_, &CurveEditor::onStylesheetChanged);
-  connect(this, &MainWindow::chromeMetricsChanged, curve_editor_, &CurveEditor::onChromeMetricsChanged);
   connect(ui_->tabbedPlotWidget, &TabbedPlotWidget::currentTabChanged, this, [this](PlotDocker* /*docker*/) {
     // A tab switch emits no ADS focus.
     onDockFocused(activeFocusedDock());
@@ -2002,7 +2067,7 @@ MainWindow::MainWindow(QString extensions_dir, QWidget* parent)
       broadcastTrackerTimeToVisible(toAxisDouble(session_->playbackEngine().currentTime()));
     }
   });
-  bindEditorToPlot(firstPlotOfActiveTab());
+  plot_config_panel_->bindPlot(firstPlotOfActiveTab());
 
   pushInitialUndoState();
   updateUndoRedoActions();
@@ -2024,7 +2089,7 @@ IDataWidget* MainWindow::makeSceneDock(const QString& kind, QWidget* parent) {
     });
     connect(widget, &SceneDockWidget::workspaceChanged, &scene_undo_debounce_, qOverload<>(&QTimer::start));
     widget->setSessionManager(&session_->sessionManager());
-    widget->setTransformService(transform_service_.get());
+    widget->setTransformService(session_->transformService());
     widget->setFixedFrameMemory(fixed_frame_memory_.get());
     widget->setSettings(app_settings_.get());
     topic_demand_controller_->registerSceneDock(widget);
@@ -2259,6 +2324,7 @@ void MainWindow::onPlaceholderTopicDropped(
 }
 
 MainWindow::~MainWindow() {
+  auditInvariants(u"teardown"_s);  // at every test's end too: each GUI test destroys its window
   QDesktopServices::unsetUrlHandler(u"pj-update"_s);
   // Before `delete ui_`: stop() emits stopped(), whose slot touches the left panel, and a quit that never ran
   // closeEvent (--screenshot, --exit-after-layout) reaches here with recording live.
@@ -3140,6 +3206,49 @@ QSet<QString> MainWindow::captureHistoryDataUniverse() const {
   return universe;
 }
 
+QSet<QString> MainWindow::historyExemptOutputs() const {
+  QSet<QString> outputs;
+  for (const DataProcessorService::TransformRecipe& recipe :
+       session_->sessionManager().dataProcessorService().transformRecipes()) {
+    if (recipe.history_exempt) {
+      for (const std::string& topic : DataProcessorService::materializedTopicNames(recipe)) {
+        outputs.insert(QString::fromStdString(topic));
+      }
+    }
+  }
+  // An on-demand node with a number output writes one series topic named like its key (SeriesRunner).
+  const RecipeGraph& graph = session_->sessionManager().onDemandService().graph();
+  for (const std::string& key : graph.keys()) {
+    const RecipeGraph::Node* node = graph.find(key);
+    if (node != nullptr && node->recipe.history_exempt &&
+        std::ranges::any_of(node->recipe.outputs, [](const scripting::OutputSpec& output) {
+          return output.type == scripting::OutputType::kNumber;
+        })) {
+      outputs.insert(QString::fromStdString(key));
+    }
+  }
+  return outputs;
+}
+
+void MainWindow::forgetRemovedExemptOutputs() {
+  if (applying_state_ || progressive_restore_ != nullptr) {
+    return;
+  }
+  const QSet<QString> live = historyExemptOutputs();
+  const QSet<QString> gone = history_exempt_outputs_ - live;
+  history_exempt_outputs_ = live;
+  // A state names a series by topic, in an attribute ("/x" or "/x/field").
+  const auto plots = [&gone](const CapturedWorkspace& state) {
+    return std::ranges::any_of(gone, [&state](const QString& topic) {
+      const QByteArray quoted = "=\"" + topic.toHtmlEscaped().toUtf8();
+      return state.xml.contains(quoted + '"') || state.xml.contains(quoted + '/');
+    });
+  };
+  if (std::ranges::any_of(undo_states_, plots) || std::ranges::any_of(redo_states_, plots)) {
+    resetUndoHistory();
+  }
+}
+
 void MainWindow::reconcileHistoryWithDataUniverse() {
   const QSet<QString> current_universe = captureHistoryDataUniverse();
   if (!current_universe.contains(history_data_universe_)) {
@@ -3212,7 +3321,7 @@ void MainWindow::onFileLoaded(
   // A same-source reload evicts the old objects after removeDataset was signalled; a 2D viewer may still be bound
   // to one.
   syncWidgetsToCatalog();
-  if (!progressive_layout_in_flight_) {
+  if (progressive_restore_ == nullptr) {
     reconcileHistoryWithDataUniverse();
   }
   // currentTimeChanged fires only on a change: a load landing the cursor where it was would leave the Value column
@@ -3281,39 +3390,11 @@ void MainWindow::confirmAndRemoveDependentTransforms(
 }
 
 void MainWindow::onCatalogTrashRequested(QStringList keys, bool covers_all) {
-  CatalogModel& catalog = session_->catalogModel();
   if (covers_all) {
-    if (streaming_manager_ != nullptr &&
-        (streaming_manager_->hasActiveSession() || streaming_manager_->hasPendingStart())) {
-      streaming_manager_->stopAllAndWait(tr("dataset removed"));
-      active_streaming_dataset_id_ = 0;
-      streaming_playback_seeded_ = false;
-    }
-    if (pending_binder_ != nullptr) {
-      pending_binder_->clear();
-    }
-    clearPendingSceneRestores();
-    // Same order as the "Remove all Datasets" wipe in the constructor.
-    kept_derived_ = QDomDocument();
-    session_->sessionManager().batchEngine().clearAllGenerators();
-    session_->sessionManager().clearAllObjects();
-#ifdef PJ_WITH_SCENE3D
-    if (transform_service_ != nullptr) {
-      transform_service_->invalidateAll();
-    }
-#endif
-    // AppSession's cleared() hook also resets the transport to empty.
-    catalog.clearAll(/*tombstone=*/false);
-    SessionManager& session_manager = session_->sessionManager();
-    for (const DatasetId id : session_manager.dataEngine().listDatasets()) {
-      session_manager.removeDataset(id);
-    }
-    resetUndoHistory();
-#ifdef PJ_TARGET_WASM
-    updateBrowserLayoutActions();
-#endif
+    onRemoveAllDatasetsRequested();
     return;
   }
+  CatalogModel& catalog = session_->catalogModel();
   std::vector<TopicId> removed_topics;
   for (const QString& key : keys) {
     if (const auto d = catalog.curveDescriptor(key, SeriesCapability::kAny)) {
@@ -3340,14 +3421,12 @@ void MainWindow::onCatalogTrashRequested(QStringList keys, bool covers_all) {
     model.removeItems(std::vector<QString>(keys.begin(), keys.end()));
     if (model.items().empty()) {
       kept_derived_ = QDomDocument();  // nothing left for a kept entry to come back to, as after Remove all
+      syncKeptDerivedDemand();
     }
     if (pending_binder_ != nullptr) {
       static_cast<void>(pending_binder_->flush({}));
     }
-    // Not while streaming: the slider is scoped to the active stream, and a catalog-wide recompute would stomp it.
-    if (active_streaming_dataset_id_ == 0) {
-      session_->seedPlaybackFromSession();
-    }
+    session_->reseedPlaybackAfterRemoval();
     resetUndoHistory();
 #ifdef PJ_TARGET_WASM
     updateBrowserLayoutActions();
@@ -3364,31 +3443,17 @@ void MainWindow::removeDatasetData(DatasetId dataset_id) {
   }
   // Any stream, not only the active one: its worker must stop writing before the storage is erased.
   if (streaming_manager_ != nullptr) {
+    // A stream that ended on its own has no session to stop; its paused rows go with the erase (datasetRemoved).
     static_cast<void>(streaming_manager_->stopDatasetAndWait(dataset_id, tr("dataset removed")));
-    // A stream that ended on its own had no session to stop, and may have left paused rows.
-    streaming_manager_->removeSecondaryDataset(dataset_id);
   }
-  if (dataset_id == active_streaming_dataset_id_) {
-    active_streaming_dataset_id_ = 0;
+  if (dataset_id == session_->activeStreamingDataset()) {
+    // Before the catalog drops it: its handlers no longer follow it.
+    session_->setActiveStreamingDataset(0);
     streaming_playback_seeded_ = false;
-  }
-  // No tombstone: a later load of the same source mints a new DatasetId instead of reattaching to an empty shell.
-  // Order: TF first (invalidateDataset walks the object topics eviction removes), then objects (so itemsRemoved
-  // prunes the scene layers), then the catalog (tearing down every curve adapter), and only then the engine:
-  // DataEngine::removeDataset requires every reader invalidated first.
-#ifdef PJ_WITH_SCENE3D
-  if (transform_service_ != nullptr) {
-    transform_service_->invalidateDataset(dataset_id);
-  }
-#endif
-  session_->sessionManager().evictDatasetObjects(dataset_id);
-  session_->catalogModel().removeDataset(dataset_id, /*tombstone=*/false);
-  if (session_->sessionManager().removeDataset(dataset_id)) {
-    session_->catalogModel().rebuildIfChanged();
   }
   // loadedSources() stays whole for quick reload; appendDataSourceElement's liveness filter keeps the removed
   // source out of a saved layout.
-  file_loader_->untrackDataset(dataset_id);
+  removeDatasetStorage(session_->sessionManager(), session_->catalogModel(), dataset_id);
 #ifdef PJ_TARGET_WASM
   updateBrowserLayoutActions();
 #endif
@@ -3429,16 +3494,123 @@ void MainWindow::onRemoveDatasetsRequested(const QList<DatasetId>& dataset_ids) 
       });
 }
 
+void MainWindow::onRemoveAllDatasetsRequested() {
+  MessageBox::questionAsync(
+      this, tr("Remove all datasets"),
+      tr("Are you sure you want to remove all datasets and their data? Running streams and loads stop. "
+         "Plots and panels stay, empty, and won't fill again when the same data returns. This cannot be undone."),
+      {{tr("Remove all"), MessageBox::kDestructiveRole}, {tr("Cancel"), MessageBox::kCancelRole}},
+      [this](int choice, bool) {
+        if (choice != 0) {
+          return;  // Cancel / Esc
+        }
+        removeAllDatasets();
+      });
+}
+
+void MainWindow::onClearStreamingDataRequested() {
+  if (streaming_manager_ != nullptr) {
+    clearStreamingDatasets(streaming_manager_->activeStreamingDatasets());
+  }
+}
+
+void MainWindow::clearStreamingDatasets(const QList<DatasetId>& dataset_ids) {
+  if (streaming_manager_ == nullptr || dataset_ids.isEmpty()) {
+    return;
+  }
+  bool any_cleared = false;
+  for (const DatasetId id : dataset_ids) {
+    if (!streaming_manager_->clearDatasetData(id)) {
+      continue;
+    }
+    any_cleared = true;
+    if (id == session_->activeStreamingDataset()) {
+      streaming_playback_seeded_ = false;
+    }
+  }
+  if (!any_cleared) {
+    return;
+  }
+  const std::optional<DisplaySeconds> range_min = session_->recomputeRange();
+  // When the cleared followed stream holds no data yet and either playback is following it live or no other dataset
+  // supplies a range, collapse range/cursor to [0, 0] without pausing live-follow so the timeline does not keep
+  // showing stale pre-clear timestamps while waiting for new samples.
+  const DatasetId followed = session_->activeStreamingDataset();
+  const bool followed_empty = followed != 0 && !session_->sessionManager().datasetDisplayRange(followed).has_value();
+  auto& playback = session_->playbackEngine();
+  if (followed_empty && (playback.isPlaying() || !range_min.has_value())) {
+    playback.setRangeAndCurrentTime(DisplayRange{DisplaySeconds{0.0}, DisplaySeconds{0.0}}, DisplaySeconds{0.0});
+  }
+  refreshStreamingSeekLock();
+  broadcastTrackerTime(toAxisDouble(playback.currentTime()));
+  auditInvariants(u"clear streaming data"_s);
+}
+
 void MainWindow::removeDatasets(const QList<DatasetId>& dataset_ids) {
   for (const DatasetId id : dataset_ids) {
     removeDatasetData(id);
   }
-  // A live stream keeps its tip-scoped slider and keeps following live.
-  if (active_streaming_dataset_id_ == 0) {
-    session_->playbackEngine().pause();
-    session_->seedPlaybackFromSession();
-  }
+  session_->reseedPlaybackAfterRemoval();
   resetUndoHistory();
+}
+
+void MainWindow::removeAllDatasets() {
+  // A restart: nothing goes on loading. Before the wipe, so a reload's rollback and the dataset of a load stopped
+  // here are wiped with the rest, and no queued load runs after it. As at close: the layout restore and its batch,
+  // then the file loads, then the toolbox imports.
+  supersedeActiveRestore(
+      "layout-removed-all", tr("A layout still waiting for its data was not loaded: all datasets were removed."));
+#ifdef PJ_TARGET_WASM
+  // Before discardAll: a cancelled replay takes the terminals discardAll delivers as its own cancel and ends
+  // quietly; otherwise it reads them as failed imports and warns, and a replay still downloading or staging would
+  // queue its imports after the wipe.
+  cancelLayoutFromUrl();
+  cancelBrowserReplay();
+#endif
+  file_loader_->discardAll();
+  stopAllToolboxImports();
+  if (streaming_manager_ != nullptr &&
+      (streaming_manager_->hasActiveSession() || streaming_manager_->hasPendingStart())) {
+    streaming_manager_->stopAllAndWait(tr("dataset removed"));
+    session_->setActiveStreamingDataset(0);
+    streaming_playback_seeded_ = false;
+  }
+  // Every waiting intent goes before the data, as in removeDatasetData: the binder's, and each panel's own. A plot
+  // keeps its curve drops apart from the binder's entries, as workspace state the next binding rebuild stages again.
+  if (pending_binder_ != nullptr) {
+    pending_binder_->clear();
+  }
+  forEachDock([](DockWidget* dock) { dock->discardAllDataReferences(); });
+  kept_derived_ = QDomDocument();
+  syncKeptDerivedDemand();
+  // Objects go before the catalog changes, so cleared() subscribers see the topics gone. Eviction stays out of
+  // clearAll(), which speculative callers use. lastLoadedSource is kept for quick reload. An all_datasets generator
+  // is bound to the session, not a dataset: removeDataset() would leave it publishing onto whatever loads next.
+  session_->sessionManager().batchEngine().clearAllGenerators();
+  session_->sessionManager().clearAllObjects();
+  if (TransformService* const transforms = session_->transformService(); transforms != nullptr) {
+    transforms->invalidateAll();
+  }
+  // Objects go before the catalog, so its cleared() finds them gone and resets the 2D viewers. The catalog (no
+  // tombstone) goes before the engine erase, so widgets drop their curve adapters on cleared() before the storage
+  // goes (DataEngine::removeDataset's invalidate-first contract). Without the erase a reload would reattach to the
+  // emptied shells. AppSession's cleared() hook also resets the transport to empty.
+  session_->catalogModel().clearAll(/*tombstone=*/false);
+  SessionManager& session_manager = session_->sessionManager();
+  for (const DatasetId id : session_manager.dataEngine().listDatasets()) {
+    // Again before each erase, as in removeDatasetData: an erase that retires topics rebuilds the catalog, which lists
+    // the datasets this loop has yet to erase.
+    session_->catalogModel().removeDataset(id, /*tombstone=*/false);
+    session_manager.removeDataset(id);
+  }
+  // A restart is not paused. The pause buffer is empty by now, so the resume this toggles merges nothing.
+  ui_->leftPanel->setStreamingPaused(false);
+  ui_->leftPanel->setStreamingActive(false);
+  resetUndoHistory();
+#ifdef PJ_TARGET_WASM
+  updateBrowserLayoutActions();
+#endif
+  auditInvariants(u"remove all datasets"_s);
 }
 
 void MainWindow::onMergeDatasetsRequested(const QList<DatasetId>& dataset_ids) {
@@ -3482,6 +3654,9 @@ void MainWindow::onShowPreferencesDialog() {
 }
 
 void MainWindow::bindRecordingPreferences(PreferencesDialog& dialog) {
+  connect(&dialog, &PreferencesDialog::streamingMemoryChanged, streaming_manager_.get(), [this](int mib) {
+    streaming_manager_->setObjectMemoryBudget(static_cast<size_t>(mib) << 20);
+  });
   connect(&dialog, &PreferencesDialog::recordingSettingsChanged, this, [this]() {
     recording_service_->setSettings(RecordingService::loadSettings());
 #ifndef __EMSCRIPTEN__
@@ -3681,6 +3856,9 @@ void MainWindow::checkForUpdates(bool interactive) {
           case UpdateRoute::AptAddRepository:
             message += u"<br>"_s + tr("Get it, and future releases, through apt:<br>"
                                       "<code>curl -fsSL https://apt.plotjuggler.io/pj4_install.sh | sudo sh</code>");
+            break;
+          case UpdateRoute::SnapRefresh:
+            message += u"<br>"_s + tr("Update with <code>sudo snap refresh plotjuggler4</code>");
             break;
           case UpdateRoute::MaintenanceTool:
             message += u"<br>"_s + tr("<a href=\"pj-update:maintenance-tool\">Update now</a> (PlotJuggler will close)");
@@ -4107,7 +4285,10 @@ void MainWindow::onPlotTabAdded(PlotDocker* docker) {
       onPlotAdded(dock->plotWidget());
     }
   }
-  bindEditorToPlot(firstPlotOfActiveTab());
+  // The constructor reaches here through wireExistingPlots before the right-panel pages exist.
+  if (plot_config_panel_ != nullptr) {
+    plot_config_panel_->bindPlot(firstPlotOfActiveTab());
+  }
 }
 
 void MainWindow::onPlotAdded(PlotWidget* plot) {
@@ -4133,8 +4314,8 @@ void MainWindow::onPlotAdded(PlotWidget* plot) {
   connect(plot, &PlotWidget::markerTargetsChanged, this, &MainWindow::onPlotMarkerTargetsChanged, Qt::UniqueConnection);
   reportMarkerStatus(plot);
   pushSeriesStatus(plot);
-  if (curve_editor_ != nullptr && curve_editor_->plot() == nullptr) {
-    bindEditorToPlot(plot);
+  if (plot_config_panel_ != nullptr && plot_config_panel_->plot() == nullptr) {
+    plot_config_panel_->bindPlot(plot);
   }
 }
 
@@ -4470,8 +4651,8 @@ void MainWindow::onTrackerMovedFromWidget(QPointF point) {
 }
 
 DatasetId MainWindow::representativeDatasetId() const {
-  if (active_streaming_dataset_id_ != 0) {
-    return active_streaming_dataset_id_;
+  if (session_->activeStreamingDataset() != 0) {
+    return session_->activeStreamingDataset();
   }
   if (const auto datasets = session_->sessionManager().dataEngine().listDatasets(); !datasets.empty()) {
     return datasets.front();
@@ -4520,7 +4701,7 @@ void MainWindow::onFirstObjectTopicAdded(DockWidget* dock) {
 }
 
 void MainWindow::seedStreamingPlaybackFromDrop() {
-  if (active_streaming_dataset_id_ == 0) {
+  if (session_->activeStreamingDataset() == 0) {
     return;
   }
   // Once per stream: a later drop must not re-snap a paused scrub.
@@ -4528,7 +4709,7 @@ void MainWindow::seedStreamingPlaybackFromDrop() {
     return;
   }
   streaming_playback_seeded_ = true;
-  if (const auto range = session_->sessionManager().datasetDisplayRange(active_streaming_dataset_id_);
+  if (const auto range = session_->sessionManager().datasetDisplayRange(session_->activeStreamingDataset());
       range.has_value()) {
     auto& engine = session_->playbackEngine();
     if (engine.isPlaying()) {
@@ -4545,7 +4726,7 @@ void MainWindow::refreshStreamingSeekLock() {
   }
   // Live and playing: the cursor is held at the tip (PlaybackEngine::onTick and each live ingest). Pausing unlocks
   // scrubbing.
-  const bool lock = active_streaming_dataset_id_ != 0 && session_->playbackEngine().isPlaying();
+  const bool lock = session_->followsLiveStream();
   ui_->timelineWidget->setSeekLocked(lock);
   setSourceTimelineStreamingLock(lock);
 }
@@ -4797,7 +4978,7 @@ void MainWindow::syncWidgetsToCatalog() {
   // An emptied object viewer becomes a placeholder, except in a plugin's own tab: the plugin chose its kind.
   forEachPlot([](PlotWidget* plot) { plot->revalidate(); });
   // An embedded view keeps its emptied widget too. The binding never re-applies an unchanged request, so the shell
-  // re-attaches what it still asks for, and forgets an evicted topic's id (clear() reuses ids).
+  // re-attaches what it still asks for, and forgets an evicted topic's id (a dead id names nothing).
   for (const QPointer<SceneDockWidget>& view : embedded_scene_views_) {
     if (view != nullptr) {
       (void)view->revalidateObjects();
@@ -4895,7 +5076,7 @@ void MainWindow::linkedZoomOut() {
 void MainWindow::closeEvent(QCloseEvent* event) {
   // First: the import batch's provider jobs are cancelled and joined and its tickets discarded, so no provider
   // worker calls into the loader or session while they tear down. Nothing settles: the window is going.
-  if (progressive_layout_in_flight_) {
+  if (progressive_restore_ != nullptr) {
     cancelProgressiveLayoutRestore();
   }
   resetLayoutImportBatch();
@@ -4916,7 +5097,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
   if (streaming_manager_ != nullptr &&
       (streaming_manager_->hasActiveSession() || streaming_manager_->hasPendingStart())) {
     streaming_manager_->stopAllAndWait(tr("application shutdown"));
-    active_streaming_dataset_id_ = 0;
+    session_->setActiveStreamingDataset(0);
     streaming_playback_seeded_ = false;
   }
 #endif
@@ -5289,7 +5470,7 @@ void MainWindow::loadLayoutFromPath(
         interactivity == LayoutLoadInteractivity::kInteractive ? MissingCurvePolicy::kPrompt
                                                                : MissingCurvePolicy::kRetainAndDiagnose,
         failure_id, error);
-    emit layoutRestoreSettled(false, ++layout_loads_);
+    startLayoutLoad()->settle(false);
     return;
   }
   loadLayoutDocument(
@@ -5297,18 +5478,23 @@ void MainWindow::loadLayoutFromPath(
       chosen_files);
 }
 
+std::shared_ptr<MainWindow::LayoutRestoreSession> MainWindow::startLayoutLoad() {
+  return std::make_shared<LayoutRestoreSession>(
+      ++layout_loads_, [this](bool success, quint64 load) { emit layoutRestoreSettled(success, load); });
+}
+
 void MainWindow::loadLayoutDocument(
     QDomDocument doc, const LayoutOrigin& origin, LayoutLoadInteractivity interactivity,
     const std::optional<QStringList>& current_data_files, const QStringList& chosen_files) {
-  const quint64 load = ++layout_loads_;
+  const std::shared_ptr<LayoutRestoreSession> load = startLayoutLoad();
   snapshotStreamWindowAtLayoutOpen();
   const bool interactive = interactivity == LayoutLoadInteractivity::kInteractive;
   // Governs every failure surface of this load, entry failures included: an automated (--layout) run must never
   // open a modal.
   const MissingCurvePolicy restore_policy =
       interactive ? MissingCurvePolicy::kPrompt : MissingCurvePolicy::kRetainAndDiagnose;
-  // Every terminal outcome (entry failures, user cancels, both restore legs' ends) emits layoutRestoreSettled
-  // exactly once: --exit-after-layout waits for it.
+  // Every terminal outcome (entry failures, user cancels, both restore legs' ends) settles `load`, which emits
+  // layoutRestoreSettled exactly once: --exit-after-layout waits for it.
   const QString layout_name = QFileInfo(origin.name).fileName();
   const std::optional<QDir> layout_dir = origin.folder();
   if (interactive) {
@@ -5324,7 +5510,7 @@ void MainWindow::loadLayoutDocument(
           &resource_error)) {
     reportLayoutRestoreIssue(
         restore_policy, "layout-resources-invalid", tr("'%1' cannot be loaded: %2").arg(origin.name, resource_error));
-    emit layoutRestoreSettled(false, load);
+    load->settle(false);
     return;
   }
 #endif
@@ -5500,7 +5686,7 @@ void MainWindow::loadLayoutDocument(
              {tr("Load Layout only"), MessageBox::kNeutralRole},
              {tr("Cancel"), MessageBox::kCancelRole}});
         if (choice == kCancel || choice < 0) {
-          emit layoutRestoreSettled(false, load);
+          load->settle(false);
           return;
         }
         do_reload = (choice == kReloadOriginal);
@@ -5514,7 +5700,7 @@ void MainWindow::loadLayoutDocument(
           batch_result = batch->start();
           if (batch_result == LayoutImportBatch::StartResult::kCancelledByUser) {
             // start() enqueued and captured nothing (the batch tests pin it): the old restore keeps draining.
-            emit layoutRestoreSettled(false, load);
+            load->settle(false);
             return;
           }
         }
@@ -5551,7 +5737,7 @@ void MainWindow::loadLayoutDocument(
         restore_policy, "layout-apply-no-data",
         tr("No data is loaded, and the layout's data sources could not be restored:\n\n%1")
             .arg(source_failures.join(u"\n\n"_s)));
-    emit layoutRestoreSettled(false, load);
+    load->settle(false);
     return;
   }
   if (!stream_failures.empty()) {
@@ -5572,10 +5758,10 @@ void MainWindow::loadLayoutDocument(
           reportLayoutRestoreIssue(restore_policy, "layout-datasets-removed", chosen.removed);
         }
         if (!chosen.doc.has_value()) {
-          emit layoutRestoreSettled(false, load);  // nothing was applied yet
+          load->settle(false);  // nothing was applied yet
           return;
         }
-        applyRestoredLayout(*chosen.doc, origin, restore_policy, tracks, load, chosen.compared);
+        applyRestoredLayout(*chosen.doc, origin, restore_policy, tracks, *load, chosen.compared);
       });
 }
 
@@ -5584,7 +5770,7 @@ void MainWindow::loadLayoutForAgent(QDomDocument doc, const LayoutOrigin& origin
 }
 
 bool MainWindow::layoutLoadInFlight() const {
-  return progressive_layout_in_flight_ || layout_selection_pending_;
+  return progressive_restore_ != nullptr || layout_selection_pending_;
 }
 
 bool MainWindow::layoutLoadWouldDiscardWork() {
@@ -6604,7 +6790,7 @@ QString MainWindow::startReplayStreamsAndApply(QDomDocument apply_doc, const QSt
   PlaybackEngine& engine = session_->playbackEngine();
   if (!replay.streams.empty() || preset) {
     replay.transport_before_apply = BrowserLayoutRuntime::Transport{
-        .followed_stream = active_streaming_dataset_id_,
+        .followed_stream = session_->activeStreamingDataset(),
         .seeded = streaming_playback_seeded_,
         .playing = engine.isPlaying(),
         .current_time = engine.currentTime(),
@@ -6626,7 +6812,7 @@ QString MainWindow::startReplayStreamsAndApply(QDomDocument apply_doc, const QSt
   layout_xml::bindStreamQualifiers(apply_doc, streams.dataset_for_identity);
   // The previous preset's data goes only after this layout applies, and the restore drives every new view to the
   // playhead: left where the previous preset had it, a scene view folds its marker history up to that time.
-  if (preset && active_streaming_dataset_id_ == 0) {
+  if (preset && session_->activeStreamingDataset() == 0) {
     engine.setCurrentTime(engine.rangeMin());
   }
   return applyBrowserRestoredLayout(std::move(apply_doc), replay.layout_name, streams.tracks) ? QString{}
@@ -6664,7 +6850,7 @@ void MainWindow::replacePreviousPresetData() {
     runtime.sources.remove(identity);
   }
   // The timeline spans what is left, not the previous preset's recordings too.
-  if (active_streaming_dataset_id_ == 0) {
+  if (session_->activeStreamingDataset() == 0) {
     session_->seedPlaybackFromSession();
   }
   resetUndoHistory();
@@ -6708,9 +6894,7 @@ void MainWindow::rollbackBrowserReplayImports() {
   // again first, so the range below is its window.
   if (transport.has_value() && transport->followed_stream != 0 &&
       !streaming_manager_->layoutSourceId(transport->followed_stream).isEmpty()) {
-    active_streaming_dataset_id_ = transport->followed_stream;
-    session_->setActiveStreamingDataset(active_streaming_dataset_id_);
-    engine.setHoldAtRangeMax(true);
+    session_->setActiveStreamingDataset(transport->followed_stream);
   }
   session_->seedPlaybackFromSession();
   if (transport.has_value()) {
@@ -6827,11 +7011,18 @@ void MainWindow::cancelLayoutFromUrl() {
     finishBrowserLayoutLoad(runtime.loading_url.toString(), false, u"cancelled"_s);
     return;
   }
-  if (!runtime.replay.has_value() || runtime.replay->source_urls.isEmpty() || runtime.replay->cancelled) {
+  if (runtime.replay.has_value() && !runtime.replay->source_urls.isEmpty()) {
+    cancelBrowserReplay();
+  }
+}
+
+void MainWindow::cancelBrowserReplay() {
+  BrowserLayoutRuntime& runtime = *browser_layout_runtime_;
+  if (!runtime.replay.has_value() || runtime.replay->cancelled) {
     return;
   }
   if (runtime.replay->pending_tickets.isEmpty()) {
-    // Still downloading or staging: nothing was imported yet.
+    // Still downloading, picking or staging: nothing was imported yet.
     const QString name = runtime.replay->layout_name;  // finishing ends the replay
     finishBrowserLayoutLoad(name, false, u"cancelled"_s);
     return;
@@ -6925,20 +7116,24 @@ void MainWindow::loadAtStartup(const QStringList& data_files, const QString& lay
       dialog_files.push_back(path);
     }
   }
-  const bool ask_mode = file_loader_->batchRepeatsADialog(dialog_files);
-  if (interactive && absolute_files.size() >= 2 && (ask_mode || list_files)) {
+  const std::vector<ExtensionLoaders> extensions = file_loader_->loadersFor(dialog_files);
+  if (interactive && absolute_files.size() >= 2 && (FileLoader::batchAsks(extensions) || list_files)) {
     QPointer<MainWindow> self(this);
     BatchLoadDialog::ask(
-        this, absolute_files, ask_mode, list_files,
+        this, absolute_files, extensions, list_files,
         [self, absolute_files, layout_path, layout_sources](std::optional<BatchLoadDialog::Answer> answer) {
           if (self.isNull()) {
             return;
           }
           if (!answer.has_value()) {
             if (!layout_path.isEmpty()) {
-              emit self->layoutRestoreSettled(false, ++self->layout_loads_);
+              self->startLayoutLoad()->settle(false);
             }
             return;
+          }
+          for (auto it = answer->batch->loaders.cbegin(); it != answer->batch->loaders.cend(); ++it) {
+            self->file_loader_->rememberLoader(
+                it.key(), {.manifest_id = it.value(), .this_session = answer->loaders_this_session});
           }
           self->loadStartupFiles(
               absolute_files, layout_path, layout_sources, /*interactive=*/true, answer->batch, answer->compared);
@@ -7016,7 +7211,7 @@ void MainWindow::loadStartupFiles(
     QTimer::singleShot(0, this, [this, batch, layout_path, absolute_files, layout_interactivity, compared]() {
       if (!layout_path.isEmpty()) {
         if (batch->failed) {
-          emit layoutRestoreSettled(false, ++layout_loads_);
+          startLayoutLoad()->settle(false);
         } else {
           loadLayoutFromPath(layout_path, layout_interactivity, absolute_files, compared);
         }
@@ -7135,7 +7330,7 @@ void MainWindow::restoreBrowserChromeAndPanels(const QDomDocument& doc, const QS
 
 void MainWindow::applyRestoredLayout(
     QDomDocument doc, const LayoutOrigin& origin, MissingCurvePolicy policy, const LayoutTimelinePlan& stream_tracks,
-    quint64 load, const std::vector<DatasetId>& compared) {
+    LayoutRestoreSession& load, const std::vector<DatasetId>& compared) {
   // Each curve binds to the first loaded dataset (load order) holding its topic+field, so a multi-file layout
   // restores per source and a layout reuses on a similar recording; no "which dataset?" prompt. Never reached with
   // async work pending (that goes progressive).
@@ -7143,7 +7338,7 @@ void MainWindow::applyRestoredLayout(
     // A no-op: an in-flight previous restore keeps draining.
     reportLayoutRestoreIssue(
         policy, "layout-apply-no-data", tr("No data is loaded. Open a data source before applying this layout."));
-    emit layoutRestoreSettled(false, load);
+    load.settle(false);
     return;
   }
   // Commit point (a no-op when the do_reload branch already superseded).
@@ -7155,11 +7350,12 @@ void MainWindow::applyRestoredLayout(
       resolveLayoutTimelineTracks(layout_xml::extractDataSource(doc, origin.folder()), stream_tracks);
   // A restore that refuses (below, reported as a failure) is not rolled back, so the offsets stay put for it.
   if (!restoreRefuses(doc)) {
-    static_cast<void>(applyLayoutTimelineOffsets(timeline_plan));
-    // Before the restore builds and fits the plots, so each copy's view opens on its run's aligned data.
+    // Before the restore builds and fits the plots, so each copy's view opens on its run's aligned data. The saved
+    // offsets go after it: a layout's saved offset wins over the alignment, as on the browser path.
     if (source_timeline_controller_ != nullptr) {
       source_timeline_controller_->alignStartsOf(compared);
     }
+    static_cast<void>(applyLayoutTimelineOffsets(timeline_plan));
   }
   // The restore path shared with undo/redo. Processors are recreated before the curve rebind, so derived outputs
   // are in the catalog.
@@ -7169,7 +7365,7 @@ void MainWindow::applyRestoredLayout(
   layout_issue_capture_ = nullptr;
   switch (restore_result) {
     case RestoreResult::kCancelled:
-      emit layoutRestoreSettled(false, load);
+      load.settle(false);
       return;  // the user aborted at the missing-curve prompt
     case RestoreResult::kFailed:
       // A data source reloaded above stays loaded: FileLoader has no unload and DataEngine no transactional commit.
@@ -7177,7 +7373,7 @@ void MainWindow::applyRestoredLayout(
           policy, "layout-apply-failed",
           tr("Layout was parsed but could not be applied. If a data source was reloaded, it is still loaded.") +
               (issues.isEmpty() ? QString{} : u"\n\n"_s + issues.join(u"\n\n"_s)));
-      emit layoutRestoreSettled(false, load);
+      load.settle(false);
       return;
     case RestoreResult::kApplied:
       break;
@@ -7185,7 +7381,7 @@ void MainWindow::applyRestoredLayout(
 
   restoreChromeAndPanels(doc, origin, &timeline_plan);
   commitRestoredLayout(doc, policy);
-  emit layoutRestoreSettled(true, load);
+  load.settle(true);
 }
 
 void MainWindow::restoreChromeAndPanels(
@@ -7201,9 +7397,11 @@ void MainWindow::restoreChromeAndPanels(
     // A progressive reload may not have registered every dataset path yet: re-resolved at drain, before the marker
     // generators replay.
     const QList<layout_xml::DataSourceRef> sources = layout_xml::extractDataSource(doc, origin.folder());
-    static_cast<void>(applyTimelineStateFromLayout(sources));
-    if (progressive_layout_in_flight_) {
-      pending_timeline_sources_ = sources;
+    if (progressive_restore_ != nullptr) {
+      static_cast<void>(applyTimelineStateFromLayout(sources, progressive_restore_->stream_tracks));
+      progressive_restore_->timeline_sources = sources;
+    } else {
+      static_cast<void>(applyTimelineStateFromLayout(sources));
     }
   }
 
@@ -7220,23 +7418,28 @@ void MainWindow::restoreChromeAndPanels(
 }
 
 void MainWindow::beginProgressiveLayoutRestore(
-    QDomDocument doc, const LayoutOrigin& origin, MissingCurvePolicy policy, quint64 load,
-    const LayoutTimelinePlan& stream_tracks) {
+    QDomDocument doc, const LayoutOrigin& origin, MissingCurvePolicy policy,
+    const std::shared_ptr<LayoutRestoreSession>& load, const LayoutTimelinePlan& stream_tracks) {
+  // Normally none: this load superseded at its commit point. One a nested event loop began since (a load started
+  // under this load's stream-failure report) ends here, and its waiter hears that it was replaced.
+  const std::shared_ptr<LayoutRestoreSession> replaced = progressive_restore_;
   cancelProgressiveLayoutRestore();
-  progressive_stream_tracks_ = stream_tracks;
-  if (layoutImportBatchActive() && batch_workspace_checkpoint_ != nullptr) {
-    // The checkpoint start() took: only async enqueues happened since, so it is the same state.
-    progressive_previous_workspace_ = *batch_workspace_checkpoint_;
-  } else {
-    progressive_previous_workspace_ = capturePortableWorkspace();
+  if (replaced != nullptr) {
+    emitDiagnostic(
+        DiagnosticLevel::kInfo, "Layout", "layout-superseded",
+        tr("A layout still waiting for its data was not loaded: another layout load replaced it."));
+    replaced->settle(false);
   }
-  batch_workspace_checkpoint_.reset();
+  if (!load->waitForData()) {
+    return;  // settled already: nothing of it may apply
+  }
+  load->stream_tracks = stream_tracks;
+  load->previous_workspace = capturePortableWorkspace();
   // The load's interactivity, never inferred from batch survival; consumed at the drain, after every caller has
   // returned.
-  progressive_missing_curve_policy_ = policy;
-  progressive_layout_in_flight_ = true;
-  progressive_load_ = load;
-  progressive_layout_doc_ = doc;
+  load->policy = policy;
+  load->doc = doc;
+  progressive_restore_ = load;
 
   bool applied = false;
   {
@@ -7259,7 +7462,7 @@ void MainWindow::beginProgressiveLayoutRestore(
     static_cast<void>(abortProgressiveRestore());
     reportLayoutRestoreIssue(
         policy, "layout-progressive-apply-failed", tr("Layout was parsed but could not be applied."));
-    emit layoutRestoreSettled(false, progressive_load_);
+    load->settle(false);
     return;
   }
 
@@ -7270,43 +7473,38 @@ void MainWindow::beginProgressiveLayoutRestore(
       });
   // Each waiter names a reason to keep waiting and the signal that may clear it. Plain connections the gate clears
   // when it settles: queueDrained can fire several times between sequential batch children.
-  addRestoreWaiter([this]() { return file_loader_->isBusy(); }, file_loader_.get(), &FileLoader::queueDrained);
+  load->addWaiter(
+      [this]() { return file_loader_->isBusy(); },
+      connect(file_loader_.get(), &FileLoader::queueDrained, this, &MainWindow::maybeSettleProgressiveRestore));
   if (layoutImportBatchActive()) {
-    addRestoreWaiter(
+    load->addWaiter(
         [this]() { return layout_import_batch_ != nullptr && !layout_import_batch_->isFinished(); },
-        layout_import_batch_.get(), &LayoutImportBatch::finished);
+        connect(
+            layout_import_batch_.get(), &LayoutImportBatch::finished, this,
+            &MainWindow::maybeSettleProgressiveRestore));
   }
   retryPendingSceneRestores({});
   flushPendingCurveBindings({});
 }
 
-void MainWindow::clearRestoreWaiters() {
-  for (const RestoreWaiter& waiter : restore_waiters_) {
-    QObject::disconnect(waiter.conn);
-  }
-  restore_waiters_.clear();
-}
-
 void MainWindow::cancelProgressiveLayoutRestore() {
   QObject::disconnect(pending_items_added_conn_);
   pending_items_added_conn_ = {};
-  clearRestoreWaiters();
+  if (progressive_restore_ != nullptr) {
+    progressive_restore_->clearWaiters();
+  }
   if (pending_binder_ != nullptr) {
     pending_binder_->clear();
   }
   clearPendingSceneRestores();
-  pending_timeline_sources_.clear();
-  progressive_stream_tracks_.clear();
-  progressive_layout_doc_.clear();
-  progressive_previous_workspace_.reset();
-  progressive_layout_in_flight_ = false;
+  progressive_restore_.reset();
 }
 
 bool MainWindow::rollbackProgressiveWorkspace() {
-  if (!progressive_previous_workspace_.has_value()) {
+  if (progressive_restore_ == nullptr || !progressive_restore_->previous_workspace.has_value()) {
     return false;
   }
-  CapturedWorkspace previous = *progressive_previous_workspace_;
+  CapturedWorkspace previous = *progressive_restore_->previous_workspace;
   const std::vector<std::pair<DatasetId, QString>> live_datasets = session_->catalogModel().datasets();
   previous.timeline.tracks.erase(
       std::remove_if(
@@ -7400,7 +7598,7 @@ void MainWindow::schedulePendingDisplayBindingRebuild() {
   pending_binding_rebuild_scheduled_ = true;
   QTimer::singleShot(0, this, [this]() {
     pending_binding_rebuild_scheduled_ = false;
-    if (applying_state_ || progressive_layout_in_flight_) {
+    if (applying_state_ || progressive_restore_ != nullptr) {
       return;
     }
     // Skips the full-workspace serialization when nothing waits.
@@ -7501,7 +7699,8 @@ void MainWindow::reportLayoutRestoreIssue(MissingCurvePolicy policy, const char*
   }
 }
 
-bool MainWindow::finalizeUnresolvedRestoreState(MissingCurvePolicy policy, const QStringList& skipped_derived) {
+bool MainWindow::finalizeUnresolvedRestoreState(
+    const LayoutRestoreSession& restore, MissingCurvePolicy policy, const QStringList& skipped_derived) {
   QStringList shown;
   if (pending_binder_ != nullptr) {
     QSet<QString> seen;
@@ -7529,7 +7728,11 @@ bool MainWindow::finalizeUnresolvedRestoreState(MissingCurvePolicy policy, const
         tr("%n layout reference(s) could not be bound after the import: %1", nullptr, static_cast<int>(shown.size()))
             .arg(shown.join(u", "_s)));
   } else if (policy != MissingCurvePolicy::kRetainAndDiagnose && (!shown.isEmpty() || !skipped_derived.isEmpty())) {
-    switch (promptMissingCurves(shown, layoutImportFailureLines(), skipped_derived)) {
+    const MissingCurveChoice choice = promptMissingCurves(shown, layoutImportFailureLines(), skipped_derived);
+    if (progressive_restore_.get() != &restore) {
+      return false;
+    }
+    switch (choice) {
       case MissingCurveChoice::kRemove:
         // Unbound curves are in no widget; blocking scene pends would poison later exact snapshots.
         forEachSceneDock([](SceneDockWidget* scene_dock) { scene_dock->clearBlockingPendingRestores(); });
@@ -7556,8 +7759,13 @@ bool MainWindow::finalizeUnresolvedRestoreState(MissingCurvePolicy policy, const
 }
 
 void MainWindow::onProgressiveLayoutDrained() {
+  // Held here, not only by progressive_restore_: a cancel resets the member while this still settles it.
+  const std::shared_ptr<LayoutRestoreSession> load = progressive_restore_;
+  if (load == nullptr || !load->dataArrived()) {
+    return;
+  }
   // Captured at begin, never read from live batch state.
-  const MissingCurvePolicy policy = progressive_missing_curve_policy_;
+  const MissingCurvePolicy policy = load->policy;
   // kRetainAndDiagnose keeps itemsAdded connected past the drain, so retained intents still bind when their data
   // arrives (main_window_layout_import_binder_test).
   if (policy != MissingCurvePolicy::kRetainAndDiagnose) {
@@ -7567,13 +7775,13 @@ void MainWindow::onProgressiveLayoutDrained() {
 
   // Offsets before generators: an all-datasets rule reads every dataset in the display frame. Processors before the
   // binder's last pass, so derived curves resolve to fresh outputs.
-  static_cast<void>(applyPendingTimelineState());
+  static_cast<void>(applyPendingTimelineState(*load));
   // Only the preflight refuses here: a derived object that cannot be restored is skipped (applyDataProcessors).
   QString refusal;
   QStringList skipped_derived;
-  if (!progressive_layout_doc_.isNull() &&
+  if (!load->doc.isNull() &&
       !restoreDataProcessors(
-          progressive_layout_doc_.documentElement(), RestoreIntent::kReplace, &refusal, policy, &skipped_derived)) {
+          load->doc.documentElement(), RestoreIntent::kReplace, &refusal, policy, &skipped_derived)) {
     const bool rolled_back = abortProgressiveRestore();
     reportLayoutRestoreIssue(
         policy, "processor-restore-refused",
@@ -7583,7 +7791,7 @@ void MainWindow::onProgressiveLayoutDrained() {
             : tr("The layout's derived objects could not be restored: %1 The previous workspace could not be fully "
                  "restored against the reloaded data. The partial layout was kept as the new undo baseline.")
                   .arg(refusal));
-    emit layoutRestoreSettled(false, progressive_load_);
+    load->settle(false);
     return;
   }
 
@@ -7597,24 +7805,31 @@ void MainWindow::onProgressiveLayoutDrained() {
     forEachPlot([](PlotWidget* plot) { plot->applySavedViewportOrZoom(/*clear_after=*/true); });
   }
 
-  if (!finalizeUnresolvedRestoreState(policy, skipped_derived)) {
-    emit layoutRestoreSettled(false, progressive_load_);
-    return;  // the user cancelled at the missing-curve prompt
+  const bool kept = finalizeUnresolvedRestoreState(*load, policy, skipped_derived);
+  if (!kept) {
+    // Cancelled at the missing-curve question (the abort already reset progressive_restore_), or superseded under it:
+    // a superseded load settled when it was replaced, and settle() refuses the second call.
+    load->settle(false);
+    return;
+  }
+  // A load begun under the question superseded this one: nothing of this one may commit over the new restore.
+  if (progressive_restore_ != load) {
+    return;
   }
 
-  progressive_layout_in_flight_ = false;
-  commitRestoredLayout(progressive_layout_doc_, policy);
-  progressive_layout_doc_.clear();
-  progressive_previous_workspace_.reset();
+  progressive_restore_.reset();
+  commitRestoredLayout(load->doc, policy);
   // After the commit: every waiter is cleared and any batch finished, so a subscriber quitting here cannot tear down
   // an active batch. The caller retires the batch right after.
-  emit layoutRestoreSettled(true, progressive_load_);
+  load->settle(true);
 }
 
 void MainWindow::commitRestoredLayout(const QDomDocument& doc, MissingCurvePolicy policy) {
   // A relaunched pinned toolbox becomes the shown tab, and Qt moves focus into its first field.
   const RestoreFocusGuard focus_guard(this);
   kept_derived_ = std::exchange(staged_kept_derived_, QDomDocument());
+  kept_derived_unasked_ = staged_kept_derived_unasked_;
+  syncKeptDerivedDemand();
   // A kept busy panel leaves the live pinned toolboxes in place; the baseline resets either way.
   static_cast<void>(restorePinnedToolboxes(doc.documentElement(), policy));
   restoreLeftPanelState(doc);
@@ -7710,8 +7925,7 @@ void MainWindow::resetLayoutImportBatch() {
   // A running batch takes its destructor's hard shutdown: children cancelled and joined, no rollback.
   teardownLayoutBatchObservation();
   layout_import_batch_.reset();
-  batch_workspace_checkpoint_.reset();
-  if (!progressive_layout_in_flight_) {
+  if (progressive_restore_ == nullptr) {
     // Only a kRetainAndDiagnose drain's retention channel can still be up. A restore in flight owns its own.
     QObject::disconnect(pending_items_added_conn_);
     pending_items_added_conn_ = {};
@@ -7719,19 +7933,22 @@ void MainWindow::resetLayoutImportBatch() {
 }
 
 void MainWindow::supersedeActiveRestore() {
+  supersedeActiveRestore(
+      "layout-superseded", tr("A layout still waiting for its data was not loaded: another layout load replaced it."));
+}
+
+void MainWindow::supersedeActiveRestore(const char* diagnostic_id, const QString& message) {
   // A superseding load on the sync path never reaches beginProgressiveLayoutRestore, and a stale waiter settled by
   // the old load's late queueDrained would commit the old document over the new workspace.
-  const bool superseded = progressive_layout_in_flight_;
-  if (superseded) {
+  const std::shared_ptr<LayoutRestoreSession> superseded = progressive_restore_;
+  if (superseded != nullptr) {
     cancelProgressiveLayoutRestore();
   }
   resetLayoutImportBatch();
-  if (superseded) {
+  if (superseded != nullptr) {
     // Whoever waits on the old load (an agent's load_layout) hears that it ended, and why.
-    emitDiagnostic(
-        DiagnosticLevel::kInfo, "Layout", "layout-superseded",
-        tr("A layout still waiting for its data was not loaded: another layout load replaced it."));
-    emit layoutRestoreSettled(false, progressive_load_);
+    emitDiagnostic(DiagnosticLevel::kInfo, "Layout", diagnostic_id, message);
+    superseded->settle(false);
   }
 }
 
@@ -7744,14 +7961,10 @@ bool MainWindow::restoreHasPendingAsyncWork(bool reload_requested) const {
 }
 
 void MainWindow::maybeSettleProgressiveRestore() {
-  if (!progressive_layout_in_flight_) {
-    return;
-  }
   // Each waiter's signal re-runs this check.
-  for (const RestoreWaiter& waiter : restore_waiters_) {
-    if (waiter.pending && waiter.pending()) {
-      return;
-    }
+  const std::shared_ptr<LayoutRestoreSession> load = progressive_restore_;
+  if (load == nullptr || load->waiting()) {
+    return;
   }
   // The batch's own rollback already removed its datasets and restored the pre-layout workspace: no commit, no
   // second rollback.
@@ -7761,25 +7974,25 @@ void MainWindow::maybeSettleProgressiveRestore() {
     emitDiagnostic(
         DiagnosticLevel::kInfo, "Layout", "layout-import-cancelled",
         tr("Layout import was cancelled; the previous workspace was restored."));
-    emit layoutRestoreSettled(false, progressive_load_);
+    load->settle(false);
     return;
   }
-  clearRestoreWaiters();
+  load->clearWaiters();
   onProgressiveLayoutDrained();
+  if (progressive_restore_ != nullptr) {
+    return;  // a load begun during the drain superseded it, and the batch is that load's
+  }
   // Observers go before the batch. Not resetLayoutImportBatch(): a kRetainAndDiagnose drain's retention channel
   // (pending_items_added_conn_) must survive.
   teardownLayoutBatchObservation();
   layout_import_batch_.reset();
-  batch_workspace_checkpoint_.reset();
 }
 
 std::unique_ptr<LayoutImportBatch> MainWindow::makeLayoutImportBatch(bool interactive) {
   LayoutImportBatch::Hooks hooks;
   hooks.begin_workspace_checkpoint = [this]() -> std::function<bool()> {
-    // One capture serves the batch's cancel rollback and beginProgressiveLayoutRestore, which would otherwise
-    // rebuild and serialize the whole DOM again. The batch cannot name the private CapturedWorkspace type.
+    // The batch's cancel rollback. The batch cannot name the private CapturedWorkspace type.
     auto captured = std::make_shared<const CapturedWorkspace>(capturePortableWorkspace());
-    batch_workspace_checkpoint_ = captured;
     return [this, captured]() {
       return restoreWorkspaceState(*captured, MissingCurvePolicy::kExact, TimelineRestoreMode::kExact) ==
              RestoreResult::kApplied;
@@ -7834,16 +8047,17 @@ std::unique_ptr<LayoutImportBatch> MainWindow::makeLayoutImportBatch(bool intera
       capture_service, interactive, kLayoutImportMaxTransferBytes, std::move(hooks));
 }
 
-void MainWindow::retireReplacedKeptDerived() {
-  QDomElement kept = kept_derived_.documentElement();
-  if (kept.firstChildElement().isNull() || applying_state_ || progressive_layout_in_flight_) {
-    return;  // mid-restore, the live recipes may be rolled back
+bool MainWindow::standsForKept(const QDomElement& live_entry, const QDomElement& kept_entry) const {
+  if (!sameRecipeName(live_entry, kept_entry)) {
+    return false;
   }
-  QDomDocument live_doc;
-  const QDomElement live = derivedObjects().save(live_doc, SnapshotScope::kFull);
+  const QString prefix = boundDatasetPrefix(kept_entry);
+  if (prefix.isEmpty()) {
+    return true;
+  }
   // A filter or generator binding is the same recipe only on the same dataset: by path when both sides know it (a
   // live entry may carry only its session id), else by source name when the kept entry names one.
-  const auto bound_dataset = [this](const QDomElement& entry, const QString& prefix) {
+  const auto bound_dataset = [this, &prefix](const QDomElement& entry) {
     QString path = entry.attribute(prefix + u"path"_s);
     bool ok = false;
     if (const std::uint32_t id = entry.attribute(prefix + u"id"_s).toUInt(&ok); path.isEmpty() && ok) {
@@ -7851,26 +8065,26 @@ void MainWindow::retireReplacedKeptDerived() {
     }
     return std::make_pair(path.isEmpty() ? path : QDir::cleanPath(path), entry.attribute(prefix + u"source"_s));
   };
-  const auto replaces = [&](const QDomElement& live_entry, const QDomElement& kept_entry) {
-    if (!sameRecipeName(live_entry, kept_entry)) {
-      return false;
-    }
-    const QString prefix = boundDatasetPrefix(kept_entry);
-    if (prefix.isEmpty()) {
-      return true;
-    }
-    const auto [kept_path, kept_source] = bound_dataset(kept_entry, prefix);
-    const auto [live_path, live_source] = bound_dataset(live_entry, prefix);
-    if (!kept_path.isEmpty() && !live_path.isEmpty()) {
-      return kept_path == live_path;
-    }
-    return kept_source.isEmpty() || kept_source == live_source;
-  };
+  const auto [kept_path, kept_source] = bound_dataset(kept_entry);
+  const auto [live_path, live_source] = bound_dataset(live_entry);
+  if (!kept_path.isEmpty() && !live_path.isEmpty()) {
+    return kept_path == live_path;
+  }
+  return kept_source.isEmpty() || kept_source == live_source;
+}
+
+void MainWindow::retireReplacedKeptDerived() {
+  QDomElement kept = kept_derived_.documentElement();
+  if (kept.firstChildElement().isNull() || applying_state_ || progressive_restore_ != nullptr) {
+    return;  // mid-restore, the live recipes may be rolled back
+  }
+  QDomDocument live_doc;
+  const QDomElement live = derivedObjects().save(live_doc, SnapshotScope::kFull);
   for (QDomElement entry = kept.firstChildElement(); !entry.isNull();) {
     const QDomElement next = entry.nextSiblingElement();
     for (QDomElement live_entry = live.firstChildElement(); !live_entry.isNull();
          live_entry = live_entry.nextSiblingElement()) {
-      if (replaces(live_entry, entry)) {
+      if (standsForKept(live_entry, entry)) {
         kept.removeChild(entry);
         break;
       }
@@ -7879,8 +8093,138 @@ void MainWindow::retireReplacedKeptDerived() {
   }
 }
 
+void MainWindow::syncKeptDerivedDemand() {
+  std::vector<std::pair<DatasetId, QString>> wanted;
+  if (const QDomElement kept = kept_derived_.documentElement(); !kept.firstChildElement().isNull()) {
+    QHash<std::uint32_t, QString> identity_for_dataset;
+    static_cast<void>(liveStreamRecords(identity_for_dataset));
+    collectStreamInputTopics(kept, datasetsByIdentity(identity_for_dataset), wanted);
+    std::sort(wanted.begin(), wanted.end());
+    wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+  }
+  if (wanted == kept_derived_demand_) {
+    return;
+  }
+  // The new references first, so a topic both sets hold never drops out of the active set in between.
+  TopicDemandTracker& tracker = session_->topicDemandTracker();
+  for (const auto& [dataset, topic] : wanted) {
+    tracker.addReference(dataset, topic);
+  }
+  for (const auto& [dataset, topic] : kept_derived_demand_) {
+    tracker.removeReference(dataset, topic);
+  }
+  kept_derived_demand_ = std::move(wanted);
+}
+
+void MainWindow::scheduleKeptDerivedRetry() {
+  if (kept_derived_retry_scheduled_ || kept_derived_.documentElement().firstChildElement().isNull()) {
+    return;
+  }
+  kept_derived_retry_scheduled_ = true;
+  QTimer::singleShot(0, this, [this]() {
+    kept_derived_retry_scheduled_ = false;
+    retryKeptDerived();
+  });
+}
+
+void MainWindow::retryKeptDerived() {
+  retireReplacedKeptDerived();
+  syncKeptDerivedDemand();  // also for a stream that started after the entries were kept
+  const QDomElement kept = kept_derived_.documentElement();
+  if (kept.firstChildElement().isNull() || applying_state_ || progressive_restore_ != nullptr) {
+    return;
+  }
+  // The restore makes the live set what the snapshot wants, so the snapshot holds the live recipes too: unchanged,
+  // they stay as they are. Each kept entry is paired with its copy there, read back in the report.
+  QDomDocument doc;
+  QDomElement root = doc.createElement(u"root"_s);
+  doc.appendChild(root);
+  QDomElement block = derivedObjects().save(doc, SnapshotScope::kFull);
+  root.appendChild(block);
+  std::vector<std::pair<QDomElement, QDomElement>> retried;
+  for (QDomElement entry = kept.firstChildElement(); !entry.isNull(); entry = entry.nextSiblingElement()) {
+    retried.emplace_back(entry, block.appendChild(doc.importNode(entry, true)).toElement());
+  }
+  // As the load did: a kept entry names a stream by its pj-stream:// identity (keepSessionFreeQualifiers).
+  QHash<std::uint32_t, QString> identity_for_dataset;
+  static_cast<void>(liveStreamRecords(identity_for_dataset));
+  layout_xml::bindStreamQualifiers(doc, datasetsByIdentity(identity_for_dataset));
+
+  DerivedSnapshot snapshot = derivedObjects().parse(root, RestoreIntent::kReplace);
+  if (derivedObjects().refusal(snapshot).has_value()) {
+    return;
+  }
+  DerivedRestoreReport report;
+  {
+    // The restore rebuilds the catalog: its itemsAdded must not retire kept entries or record undo steps meanwhile.
+    QScopedValueRollback guard(applying_state_, true);
+    report = derivedObjects().restore(std::move(snapshot));
+  }
+  // An entry still waiting stays kept, in its session-free form, and is not reported again: the load reported it. One
+  // a load that prompts kept for a stream's topics was never listed in that prompt: once each of those topics has
+  // arrived, it is reported and dropped, as the prompt's Continue would have. While one of its streams does not run it
+  // stays kept: a stop shows nothing missing, and the stream started again under the same id may still send the topic.
+  const QSet<std::pair<std::uint32_t, QString>> arrived =
+      kept_derived_unasked_ ? arrivedTopics(session_->catalogModel()) : QSet<std::pair<std::uint32_t, QString>>{};
+  QDomDocument still_kept;
+  QDomElement still_block = still_kept.createElement(u"data_processors"_s);
+  still_kept.appendChild(still_block);
+  std::vector<QDomElement> restored;
+  std::vector<QDomElement> dropped;
+  for (const auto& [entry, copy] : retried) {
+    if (std::find(report.skipped.begin(), report.skipped.end(), copy) == report.skipped.end()) {
+      restored.push_back(entry);
+    } else if (
+        kept_derived_unasked_ && !namesStoppedStream(copy) &&
+        !waitsForStreamTopic(copy, identity_for_dataset, arrived)) {
+      dropped.push_back(copy);
+    } else {
+      still_block.appendChild(still_kept.importNode(entry, true));
+    }
+  }
+  // As a capture writes them, so every history state is one a capture could have produced: an undo into one then sees
+  // the live recipes unchanged and leaves them as they are.
+  QDomDocument history_doc;
+  const QDomElement history = derivedObjects().save(history_doc, SnapshotScope::kHistory);
+  std::vector<QDomElement> restored_history;
+  for (QDomElement live = history.firstChildElement(); !live.isNull(); live = live.nextSiblingElement()) {
+    if (std::any_of(
+            restored.begin(), restored.end(), [&](const QDomElement& entry) { return standsForKept(live, entry); })) {
+      restored_history.push_back(live);
+    }
+  }
+  kept_derived_ = std::move(still_kept);
+  syncKeptDerivedDemand();
+  syncCustomTopicsPanel();
+  if (!dropped.empty()) {
+    std::vector<DerivedDiagnostic> reasons;
+    std::copy_if(
+        report.diagnostics.begin(), report.diagnostics.end(), std::back_inserter(reasons),
+        [&dropped](const DerivedDiagnostic& diagnostic) {
+          return std::find(dropped.begin(), dropped.end(), diagnostic.entry) != dropped.end();
+        });
+    reportDerived(reasons);
+    showToast(
+        tr("A derived series saved in the layout could not be restored and was skipped.") + u"<br>"_s +
+        tr("Details are in the notifications."));
+  }
+  if (restored.empty()) {
+    return;
+  }
+  emitDiagnostic(
+      DiagnosticLevel::kInfo, "Layout", "derived-restored",
+      tr("%n derived series saved in the layout restored once their input arrived.", nullptr,
+         static_cast<int>(restored.size())));
+  // As data that arrived after the load: in every history state, not an undo step of its own. An edit still waiting
+  // for its debounce is recorded first, or folding the entry into the current state would merge it into the step
+  // before.
+  addToHistoryStates(restored_history);
+  refreshUndoBaselineForRemoval();
+}
+
 void MainWindow::appendKeptDerived(QDomDocument& doc) {
   retireReplacedKeptDerived();
+  syncKeptDerivedDemand();
   const QDomElement kept = kept_derived_.documentElement();
   if (kept.firstChildElement().isNull()) {
     return;
@@ -7895,15 +8239,11 @@ void MainWindow::appendKeptDerived(QDomDocument& doc) {
   const QSet<QString> on_demand_outputs = outputNames(block, u"on_demand"_s);
   for (QDomElement entry = kept.firstChildElement(); !entry.isNull(); entry = entry.nextSiblingElement()) {
     const QSet<QString>& taken = entry.tagName() == "transform"_L1 ? transform_outputs : on_demand_outputs;
-    bool collides = false;
-    for (QDomElement out = entry.firstChildElement(u"output"_s); !out.isNull() && !collides;
-         out = out.nextSiblingElement(u"output"_s)) {
-      collides = taken.contains(out.attribute(u"name"_s));
-    }
-    if (!collides) {
+    if (!taken.intersects(outputTopics(entry))) {
       block.appendChild(doc.importNode(entry, true));
     }
   }
+  DerivedObjects::orderEntries(block);
 }
 
 void MainWindow::saveLayoutToPath(const QString& path, bool include_data_source) {
@@ -8047,17 +8387,32 @@ bool MainWindow::checkDataProcessorDependencies(const DerivedSnapshot& snapshot,
 bool MainWindow::applyDataProcessors(DerivedSnapshot snapshot, MissingCurvePolicy policy, QStringList* skipped) {
   const DerivedRestoreReport report = derivedObjects().restore(std::move(snapshot));
   reportDerived(report.diagnostics);
-  // An unattended load keeps what it skipped, exactly those entries, for the next layout save (commitRestoredLayout).
+  // An unattended load keeps what it skipped, exactly those entries, for the retry and the next layout save
+  // (commitRestoredLayout). A load that prompts keeps only the entries that read a topic a running stream has not
+  // sent yet: they wait for it as a stream's curves do instead of being offered for removal.
   staged_kept_derived_ = QDomDocument();
-  if (policy == MissingCurvePolicy::kRetainAndDiagnose && !report.skipped.empty()) {
+  std::vector<QDomElement> waiting_for_stream;
+  const bool keeps_all = policy == MissingCurvePolicy::kRetainAndDiagnose;
+  staged_kept_derived_unasked_ = !keeps_all;
+  if ((keeps_all || policy == MissingCurvePolicy::kPrompt) && !report.skipped.empty()) {
     QHash<std::uint32_t, QString> stream_identity_for_dataset;
     static_cast<void>(liveStreamRecords(stream_identity_for_dataset));
+    QSet<std::pair<std::uint32_t, QString>> arrived;
+    if (!keeps_all && !stream_identity_for_dataset.isEmpty()) {
+      arrived = arrivedTopics(session_->catalogModel());
+    }
     QDomElement block = staged_kept_derived_.createElement(u"data_processors"_s);
     staged_kept_derived_.appendChild(block);
     for (const QDomElement& entry : report.skipped) {
-      QDomElement copy = staged_kept_derived_.importNode(entry, true).toElement();
-      keepSessionFreeQualifiers(copy, stream_identity_for_dataset);
-      block.appendChild(copy);
+      const bool waits = !keeps_all && waitsForStreamTopic(entry, stream_identity_for_dataset, arrived);
+      if (waits) {
+        waiting_for_stream.push_back(entry);
+      }
+      if (keeps_all || waits) {
+        QDomElement copy = staged_kept_derived_.importNode(entry, true).toElement();
+        keepSessionFreeQualifiers(copy, stream_identity_for_dataset);
+        block.appendChild(copy);
+      }
     }
   }
   // An empty snapshot (a progressive restore's teardown pass) empties the panel.
@@ -8071,7 +8426,10 @@ bool MainWindow::applyDataProcessors(DerivedSnapshot snapshot, MissingCurvePolic
     case MissingCurvePolicy::kPrompt:
       if (skipped != nullptr) {
         for (const DerivedDiagnostic& diagnostic : report.diagnostics) {
-          skipped->push_back(diagnostic.message);
+          if (std::find(waiting_for_stream.begin(), waiting_for_stream.end(), diagnostic.entry) ==
+              waiting_for_stream.end()) {
+            skipped->push_back(diagnostic.message);
+          }
         }
       }
       break;
@@ -8141,7 +8499,7 @@ void MainWindow::refreshCustomTopicsPanel() {
       if (node == nullptr || node->recipe.ephemeral) {
         continue;
       }
-      const std::vector<ObjectTopicId> topics = on_demand.history().topicsOf(key);
+      const std::vector<ObjectTopicId> topics = on_demand.topicsOf(key);
       const std::optional<NodeScheduler::NodeState> state = on_demand.state(key);
       size_t object_output = 0;
       for (const scripting::OutputSpec& output : node->recipe.outputs) {
@@ -8403,6 +8761,32 @@ QStringList MainWindow::recentLayouts() const {
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
   const QEvent::Type type = event->type();
+#ifdef PJ_TARGET_WASM
+  // Qt 6.12 for WebAssembly keeps a modal window above its transient parent only, so a modal opened while another one
+  // is on screen (a load warning over the welcome dialog) could open beneath it while holding the input. Show arrives
+  // before the window registers as modal: activeModalWidget() is still the one on screen. Only the stacking link
+  // changes; the QObject parent still owns the window. A modal that hides hands the windows linked to it down to its
+  // own transient parent: a window-modal dialog left with none blocks nothing and drops behind the main window.
+  if ((type == QEvent::Show || type == QEvent::Hide) && watched->isWidgetType()) {
+    auto* widget = static_cast<QWidget*>(watched);
+    QWindow* handle = widget->windowHandle();
+    if (widget->isWindow() && widget->isModal() && handle != nullptr) {
+      if (type == QEvent::Show) {
+        // Not under a modal it already stacks below: the transient cycle would recurse in Qt's ancestor walks.
+        if (QWidget* modal = QApplication::activeModalWidget();
+            modal != nullptr && !handle->isAncestorOf(modal->windowHandle(), QWindow::IncludeTransients)) {
+          handle->setTransientParent(modal->windowHandle());
+        }
+      } else {
+        for (QWindow* other : QGuiApplication::topLevelWindows()) {
+          if (other->transientParent() == handle) {
+            other->setTransientParent(handle->transientParent());
+          }
+        }
+      }
+    }
+  }
+#endif
   // A hidden embedded scene view skips the per-tick cursor moves (tickEmbeddedViews);
   // revealed, it catches up to the playhead, which may since have stopped moving.
   if (type == QEvent::Show && !embedded_scene_views_.isEmpty()) {
@@ -8478,14 +8862,14 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void MainWindow::onUndoableChange(bool force_new_state) {
-  if (applying_state_ || progressive_layout_in_flight_) {
+  if (applying_state_ || progressive_restore_ != nullptr) {
     return;
   }
   pushUndoState(force_new_state);
 }
 
 bool MainWindow::beginAgentDockChange() {
-  if (applying_state_ || progressive_layout_in_flight_) {
+  if (applying_state_ || progressive_restore_ != nullptr) {
     return false;
   }
   if (scene_undo_debounce_.isActive()) {
@@ -8908,7 +9292,7 @@ MainWindow::RestoreResult MainWindow::restoreWorkspaceState(
 }
 
 void MainWindow::onUndo() {
-  if (progressive_layout_in_flight_ || undo_states_.size() <= 1) {
+  if (progressive_restore_ != nullptr || undo_states_.size() <= 1) {
     return;
   }
 
@@ -8917,7 +9301,7 @@ void MainWindow::onUndo() {
 }
 
 void MainWindow::onRedo() {
-  if (progressive_layout_in_flight_ || redo_states_.empty()) {
+  if (progressive_restore_ != nullptr || redo_states_.empty()) {
     return;
   }
 
@@ -8936,18 +9320,90 @@ void MainWindow::restoreHistoryState(const CapturedWorkspace& target, bool undo)
     statusBar()->showMessage(
         !reason.isEmpty() ? reason : (undo ? tr("Unable to restore undo state") : tr("Unable to restore redo state")),
         3000);
-  } else if (undo) {
-    redo_states_.push_back(current_state);
-    undo_states_.pop_back();
-    hydrateCurrentUndoState(/*refresh_data_universe=*/false);
   } else {
-    undo_states_.back() = current_state;
-    undo_states_.push_back(target);
-    redo_states_.pop_back();
+    // Before hydrateCurrentUndoState, which makes the tip the live capture and so would hide a difference.
+    if (audit::enabled()) {
+      audit::report(
+          undo ? u"undo"_s : u"redo"_s, historyRestoreDifferences(target, captureWorkspace(SnapshotScope::kHistory)));
+    }
+    if (undo) {
+      redo_states_.push_back(current_state);
+      undo_states_.pop_back();
+    } else {
+      undo_states_.back() = current_state;
+      undo_states_.push_back(target);
+      redo_states_.pop_back();
+    }
     hydrateCurrentUndoState(/*refresh_data_universe=*/false);
   }
   undo_timer_.invalidate();
   updateUndoRedoActions();
+}
+
+QStringList MainWindow::historyRestoreDifferences(
+    const CapturedWorkspace& target, const CapturedWorkspace& restored) const {
+  QStringList differences;
+  if (restored.xml != target.xml) {
+    const auto [want_xml, got_xml] =
+        audit::historyComparable(target.xml, restored.xml, captureWorkspace(SnapshotScope::kFull).xml);
+    if (want_xml != got_xml) {
+      differences << u"the layout it restored differs from the history state at "_s +
+                         audit::firstDifference(want_xml, got_xml);
+    }
+  }
+  const TimelineState& want = target.timeline;
+  const TimelineState& got = restored.timeline;
+  const auto chrome = [&differences](const char* name, const auto& was, const auto& now) {
+    if (was != now) {
+      differences << u"the timeline's %1 is %2, the history state's %3"_s.arg(QLatin1StringView(name))
+                         .arg(QVariant::fromValue(now).toString(), QVariant::fromValue(was).toString());
+    }
+  };
+  // Undo leaves data alone: a dataset loaded or removed since the capture has a track on one side only. The view
+  // chrome comes back exactly only over the same data, since the scroll and the zoom clamp to the data's extent.
+  const auto datasets = [](const TimelineState& state) {
+    QList<DatasetId> ids;
+    for (const TimelineTrackState& track : state.tracks) {
+      ids << track.dataset_id;
+    }
+    std::ranges::sort(ids);
+    return ids;
+  };
+  if (datasets(want) == datasets(got)) {
+    chrome("zoom", want.zoom, got.zoom);
+    chrome("scroll_left_ns", want.scroll_left_ns, got.scroll_left_ns);
+    chrome("scroll_top_px", want.scroll_top_px, got.scroll_top_px);
+  }
+  // The name column never shows under the playback-aligned floor (alignNameColumnToPlayback), which rises with the
+  // playback bar's metrics: a state captured under a lower floor comes back at the floor.
+  const int name_floor = source_timeline_ != nullptr ? source_timeline_->nameColumnFloor() : 0;
+  chrome("name_column_width", std::max(want.name_column_width, name_floor), got.name_column_width);
+  chrome("snap", want.snap, got.snap);
+  // A history order of -1 is a dataset the timeline had no track for yet (its data came later).
+  for (const TimelineTrackState& track : want.tracks) {
+    const auto live = std::ranges::find(got.tracks, track.dataset_id, &TimelineTrackState::dataset_id);
+    if (live != got.tracks.end() && (live->display_offset_ns != track.display_offset_ns ||
+                                     (track.timeline_order >= 0 && live->timeline_order != track.timeline_order))) {
+      differences << u"dataset %1's track has offset %2 ns and order %3, the history state's %4 ns and %5"_s
+                         .arg(track.dataset_id)
+                         .arg(live->display_offset_ns)
+                         .arg(live->timeline_order)
+                         .arg(track.display_offset_ns)
+                         .arg(track.timeline_order);
+    }
+  }
+  return differences;
+}
+
+void MainWindow::auditInvariants(const QString& where) const {
+  if (!audit::enabled()) {
+    return;
+  }
+  QStringList violations = session_->catalogModel().consistencyViolations();
+  if (streaming_manager_ != nullptr) {
+    violations += streaming_manager_->pauseBufferViolations();
+  }
+  audit::report(where, violations);
 }
 
 QDomElement MainWindow::appendDataSourceElement(QDomDocument& doc, const std::optional<QDir>& layout_dir) const {
@@ -9164,20 +9620,20 @@ void MainWindow::applyLayoutTimelineOrder(const LayoutTimelinePlan& plan) {
   source_timeline_controller_->setDisplayOrder(std::move(order));
 }
 
-bool MainWindow::applyTimelineStateFromLayout(const QList<layout_xml::DataSourceRef>& sources) {
-  const LayoutTimelinePlan plan = resolveLayoutTimelineTracks(sources, progressive_stream_tracks_);
+bool MainWindow::applyTimelineStateFromLayout(
+    const QList<layout_xml::DataSourceRef>& sources, const LayoutTimelinePlan& stream_tracks) {
+  const LayoutTimelinePlan plan = resolveLayoutTimelineTracks(sources, stream_tracks);
   const bool offset_changed = applyLayoutTimelineOffsets(plan);
   applyLayoutTimelineOrder(plan);
   return offset_changed;
 }
 
-bool MainWindow::applyPendingTimelineState() {
-  if (pending_timeline_sources_.isEmpty()) {
+bool MainWindow::applyPendingTimelineState(LayoutRestoreSession& restore) {
+  if (restore.timeline_sources.isEmpty()) {
     return false;
   }
-  const QList<layout_xml::DataSourceRef> sources = std::move(pending_timeline_sources_);
-  pending_timeline_sources_.clear();
-  return applyTimelineStateFromLayout(sources);
+  const QList<layout_xml::DataSourceRef> sources = std::exchange(restore.timeline_sources, {});
+  return applyTimelineStateFromLayout(sources, restore.stream_tracks);
 }
 
 QDomElement MainWindow::saveSourceTimelineViewState(QDomDocument& doc) const {
@@ -9220,19 +9676,11 @@ QDomElement MainWindow::saveRightPanelState(QDomDocument& doc) const {
   QDomElement element = doc.createElement(u"right_panel_state"_s);
 
   // The value, not the button index, which depends on declaration order.
-  if (width_button_group_ != nullptr) {
-    const int id = width_button_group_->checkedId();
-    if (id >= 0 && id < static_cast<int>(kWidthButtonSpecs.size())) {
-      element.setAttribute(u"width"_s, QString::number(kWidthButtonSpecs[id].second, 'g'));
-    }
+  if (const auto width = plot_config_panel_->checkedLineWidth()) {
+    element.setAttribute(u"width"_s, PlotWidget::lineWidthToString(*width));
   }
-
-  // The button id is the CurveStyle value.
-  if (style_button_group_ != nullptr) {
-    const int id = style_button_group_->checkedId();
-    if (id >= 0) {
-      element.setAttribute(u"style"_s, QString::number(id));
-    }
+  if (const auto style = plot_config_panel_->checkedCurveStyle()) {
+    element.setAttribute(u"style"_s, QString::number(*style));
   }
 
   if (ui_->rightToolbarSplitter != nullptr) {
@@ -9317,25 +9765,20 @@ void MainWindow::restoreRightPanelState(const QDomElement& element) {
     return;
   }
 
-  // checkGroupButton blocks the group's signals: a passive resync must not refresh the previews.
-  if (element.hasAttribute(u"width"_s) && width_button_group_ != nullptr) {
+  // Passive: a restore must not refresh the previews.
+  if (element.hasAttribute(u"width"_s)) {
     bool ok = false;
     const double wanted = element.attribute(u"width"_s).toDouble(&ok);
     if (ok) {
-      for (int i = 0; i < static_cast<int>(kWidthButtonSpecs.size()); ++i) {
-        if (qFuzzyCompare(kWidthButtonSpecs[i].second, wanted)) {
-          checkGroupButton(width_button_group_, i);
-          break;
-        }
-      }
+      plot_config_panel_->showLineWidth(PlotWidget::lineWidthFromPixels(wanted));
     }
   }
-
-  if (element.hasAttribute(u"style"_s) && style_button_group_ != nullptr) {
+  if (element.hasAttribute(u"style"_s)) {
     bool ok = false;
     const int wanted = element.attribute(u"style"_s).toInt(&ok);
-    if (ok) {
-      checkGroupButton(style_button_group_, wanted);
+    // Range-checked before the cast: a CurveStyle outside its enumerators is undefined behaviour.
+    if (ok && wanted >= PlotWidgetBase::kLines && wanted <= PlotWidgetBase::kStepsInverted) {
+      plot_config_panel_->showCurveStyle(static_cast<PlotWidgetBase::CurveStyle>(wanted));
     }
   }
 
@@ -9559,6 +10002,7 @@ void MainWindow::pushInitialUndoState() {
   redo_states_.clear();
   undo_states_.push_back(captureWorkspace(SnapshotScope::kHistory));
   history_data_universe_ = captureHistoryDataUniverse();
+  history_exempt_outputs_ = historyExemptOutputs();
   undo_timer_.invalidate();
   updateUndoRedoActions();
 }
@@ -9597,7 +10041,7 @@ void MainWindow::pushUndoState(bool force_new_state) {
 }
 
 void MainWindow::hydrateCurrentUndoState(bool refresh_data_universe) {
-  if (applying_state_ || progressive_layout_in_flight_ || undo_states_.empty()) {
+  if (applying_state_ || progressive_restore_ != nullptr || undo_states_.empty()) {
     return;
   }
   undo_states_.back() = captureWorkspace(SnapshotScope::kHistory);
@@ -9608,8 +10052,29 @@ void MainWindow::hydrateCurrentUndoState(bool refresh_data_universe) {
   updateUndoRedoActions();
 }
 
+void MainWindow::addToHistoryStates(const std::vector<QDomElement>& entries) {
+  const auto add = [&entries](CapturedWorkspace& state) {
+    QDomDocument doc;
+    if (!doc.setContent(state.xml)) {
+      return;
+    }
+    QDomElement block = doc.documentElement().firstChildElement(u"data_processors"_s);
+    if (block.isNull()) {
+      block = doc.createElement(u"data_processors"_s);
+      doc.documentElement().appendChild(block);
+    }
+    for (const QDomElement& entry : entries) {
+      block.appendChild(doc.importNode(entry, true));
+    }
+    DerivedObjects::orderEntries(block);
+    state.xml = doc.toByteArray(2);
+  };
+  std::for_each(undo_states_.begin(), undo_states_.end(), add);
+  std::for_each(redo_states_.begin(), redo_states_.end(), add);
+}
+
 void MainWindow::refreshUndoBaselineForRemoval() {
-  if (applying_state_ || progressive_layout_in_flight_) {
+  if (applying_state_ || progressive_restore_ != nullptr) {
     return;
   }
   if (scene_undo_debounce_.isActive()) {
@@ -9625,40 +10090,10 @@ void MainWindow::refreshUndoBaselineForRemoval() {
 
 void MainWindow::updateUndoRedoActions() {
   if (undo_action_ != nullptr) {
-    undo_action_->setEnabled(!progressive_layout_in_flight_ && undo_states_.size() > 1);
+    undo_action_->setEnabled(progressive_restore_ == nullptr && undo_states_.size() > 1);
   }
   if (redo_action_ != nullptr) {
-    redo_action_->setEnabled(!progressive_layout_in_flight_ && !redo_states_.empty());
-  }
-}
-
-void MainWindow::bindEditorToPlot(PlotWidget* plot) {
-  if (curve_editor_ != nullptr) {
-    // A restore keeps a plot and re-binds it: setPlot ignores the plot it already holds, so refresh the rows, which the
-    // restore may have changed without a curve-list signal (colour, visibility, markers).
-    if (plot != nullptr && curve_editor_->plot() == plot) {
-      curve_editor_->refresh();
-    } else {
-      curve_editor_->setPlot(plot);
-    }
-  }
-  const bool enable = plot != nullptr;
-  // The group ids are the LineWidth index and the CurveStyle value; every bind resyncs them.
-  if (width_button_group_ != nullptr) {
-    for (auto* btn : width_button_group_->buttons()) {
-      btn->setEnabled(enable);
-    }
-    if (plot != nullptr) {
-      checkGroupButton(width_button_group_, static_cast<int>(plot->lineWidth()));
-    }
-  }
-  if (style_button_group_ != nullptr) {
-    for (auto* btn : style_button_group_->buttons()) {
-      btn->setEnabled(enable);
-    }
-    if (plot != nullptr) {
-      checkGroupButton(style_button_group_, static_cast<int>(plot->defaultCurveStyle()));
-    }
+    redo_action_->setEnabled(progressive_restore_ == nullptr && !redo_states_.empty());
   }
 }
 
@@ -9680,7 +10115,9 @@ DockWidget* MainWindow::activeFocusedDock() const {
 }
 
 void MainWindow::onDockFocused(DockWidget* dock) {
-  bindEditorToPlot(dock != nullptr ? dock->plotWidget() : nullptr);
+  if (plot_config_panel_ != nullptr) {
+    plot_config_panel_->bindPlot(dock != nullptr ? dock->plotWidget() : nullptr);
+  }
   ui_->curveListPanel->scheduleDisplayedKeysRefresh();
 
   // Placeholder docks and unknown widget kinds get the empty page.
@@ -9691,10 +10128,10 @@ void MainWindow::onDockFocused(DockWidget* dock) {
 #ifdef PJ_WITH_SCENE2D
   SceneDockWidget* scene2d_dock = nullptr;
 #endif
-  StateTransitionsController* strip_controller = nullptr;
+  StateTransitionsDockWidget* strip_dock = nullptr;
   if (dock != nullptr) {
     if (dock->plotWidget() != nullptr) {
-      target = plot_config_page_;
+      target = plot_config_panel_;
     } else if (dock->objectWidget() != nullptr) {
       QWidget* obj = dock->objectWidget()->widget();
 #ifdef PJ_WITH_SCENE2D
@@ -9710,26 +10147,15 @@ void MainWindow::onDockFocused(DockWidget* dock) {
       } else
 #endif
           if (auto* strip = qobject_cast<StateTransitionsDockWidget*>(obj); strip != nullptr) {
-        // The strip reuses the plot page's curves table; width and style are hidden below.
-        target = plot_config_page_;
-        strip_controller = strip->controller();
-      }
-    }
-  }
-  if (curve_editor_ != nullptr) {
-    curve_editor_->setStateTransitions(strip_controller);  // null releases the binding
-  }
-  // Everything in the plot page except the CurveEditor is a width or style section.
-  if (plot_config_page_ != nullptr && plot_config_page_->layout() != nullptr) {
-    QLayout* page_layout = plot_config_page_->layout();
-    for (int index = 0; index < page_layout->count(); ++index) {
-      QWidget* section = page_layout->itemAt(index)->widget();
-      if (section != nullptr && section != curve_editor_) {
-        section->setVisible(strip_controller == nullptr);
+        target = state_transitions_config_panel_;
+        strip_dock = strip;
       }
     }
   }
   // Before switching the stack, so the page is populated when it shows; nullptr unbinds.
+  if (state_transitions_config_panel_ != nullptr) {
+    state_transitions_config_panel_->bindDock(strip_dock);
+  }
 #ifdef PJ_WITH_SCENE2D
   if (scene2d_config_panel_ != nullptr) {
     scene2d_config_panel_->bindDock(scene2d_dock);
@@ -9790,7 +10216,7 @@ void MainWindow::buildGlobalToolbar() {
       legendCornerIcon(legend_status_ == LegendStatus::kHidden ? previous_legend_corner_ : legend_status_).toLatin1();
   button_legend_ = add_button(
       "buttonLegendPosition", initial_icon.constData(),
-      "Legend position — left-click walks TR → TL → BL → BR, then unchecks at TR before the next "
+      "Legend position: left-click walks TR → TL → BL → BR, then unchecks at TR before the next "
       "cycle. Right-click toggles show/hide at the current corner.");
   button_legend_->setCheckable(true);
   button_legend_->setChecked(legend_status_ != LegendStatus::kHidden);
@@ -9969,180 +10395,6 @@ void MainWindow::buildTimelineAlignRail() {
       btn->setFixedSize(button_extent, button_extent);
     }
   });
-}
-
-void MainWindow::buildLocalToolbar() {
-  // The plot-config page: Curve Width and Curve Style sections; the caller adds the CurveEditor.
-  auto* outer = qobject_cast<QVBoxLayout*>(plot_config_page_->layout());
-  if (outer == nullptr) {
-    return;
-  }
-
-  struct ToolSpec {
-    const char* object_name;
-    const char* icon_path;
-    const char* tooltip;
-    std::function<void()> on_click;
-  };
-  const auto on_width = [this](double w) { return [this, w]() { applyActivePlotWidth(w); }; };
-  const auto on_style = [this](int s) { return [this, s]() { applyActivePlotStyle(s); }; };
-
-  auto build_section = [this, outer](
-                           const QString& heading, const QString& header_object_name,
-                           const std::vector<ToolSpec>& specs) -> QWidget* {
-    // The objectName is a widget-tree selector.
-    auto* header = new SectionHeaderBand(heading, plot_config_page_);
-    header->setObjectName(header_object_name);
-    header->onChromeMetricsChanged(chrome_metrics_);
-    connect(this, &MainWindow::chromeMetricsChanged, header, &SectionHeaderBand::onChromeMetricsChanged);
-    outer->addWidget(header);
-
-    // Height-for-width lets the strip grow when it wraps; without it the parent asks for one row and the wrapped
-    // rows are clipped.
-    auto* strip = new QWidget(plot_config_page_);
-    QSizePolicy strip_policy(QSizePolicy::Preferred, QSizePolicy::Minimum);
-    strip_policy.setHeightForWidth(true);
-    strip->setSizePolicy(strip_policy);
-    auto* flow = new FlowLayout(
-        strip, /*margin=*/PJ::theme::space(theme::Space::None),
-        /*h_spacing=*/PJ::theme::space(theme::Space::None),
-        /*v_spacing=*/PJ::theme::space(theme::Space::None));
-    for (const auto& spec : specs) {
-      auto* btn = new SvgButton(strip);
-      btn->setObjectName(QString::fromLatin1(spec.object_name));
-      btn->setIconPath(QString::fromLatin1(spec.icon_path));
-      btn->setExtent(chrome_metrics_.icon_size + chrome_metrics_.icon_padding, chrome_metrics_.icon_size);
-      btn->setToolTip(tr(spec.tooltip));
-      connect(btn, &QToolButton::clicked, this, spec.on_click);
-      flow->addWidget(btn);
-    }
-    outer->addWidget(strip);
-    return header;
-  };
-
-  curve_width_header_ = build_section(
-      tr("Curve Width"), u"widgetLabelCurveWidth"_s,
-      {
-          {"globalWidth1_0", ":/resources/svg/line_width_1_0.svg", "Line width 1.0", on_width(1.0)},
-          {"globalWidth1_5", ":/resources/svg/line_width_1_5.svg", "Line width 1.5", on_width(1.5)},
-          {"globalWidth2_0", ":/resources/svg/line_width_2_0.svg", "Line width 2.0", on_width(2.0)},
-          {"globalWidth3_0", ":/resources/svg/line_width_3_0.svg", "Line width 3.0", on_width(3.0)},
-      });
-
-  // The id is the LineWidth index; bindEditorToPlot resyncs the checked button to the active plot.
-  width_button_group_ = new QButtonGroup(this);
-  width_button_group_->setExclusive(true);
-  const int initial_width_id = 0;
-  for (int i = 0; i < static_cast<int>(kWidthButtonSpecs.size()); ++i) {
-    auto* btn =
-        curve_width_header_->parentWidget()->findChild<QToolButton*>(QString::fromLatin1(kWidthButtonSpecs[i].first));
-    if (btn == nullptr) {
-      continue;
-    }
-    btn->setCheckable(true);
-    btn->setChecked(i == initial_width_id);
-    width_button_group_->addButton(btn, i);
-  }
-  // The per-button slot already applied it to the active plot.
-  connect(width_button_group_, &QButtonGroup::idClicked, this, [this](int /*width_id*/) {
-    syncFilterEditorPreviewDisplay();
-    syncPanelPreviewDisplay();
-  });
-
-  curve_style_header_ = build_section(
-      tr("Curve Style"), u"widgetLabelCurveStyle"_s,
-      {
-          {"globalStyleLines", ":/resources/svg/style_lines.svg", "Lines",
-           on_style(static_cast<int>(PlotWidgetBase::kLines))},
-          {"globalStyleDots", ":/resources/svg/style_dots.svg", "Dots",
-           on_style(static_cast<int>(PlotWidgetBase::kDots))},
-          {"globalStyleLinesAndDots", ":/resources/svg/style_lines_and_dots.svg", "Lines and Dots",
-           on_style(static_cast<int>(PlotWidgetBase::kLinesAndDots))},
-          {"globalStyleSticks", ":/resources/svg/style_sticks.svg", "Sticks",
-           on_style(static_cast<int>(PlotWidgetBase::kSticks))},
-          {"globalStyleSteps", ":/resources/svg/style_steps.svg", "Steps (pre)",
-           on_style(static_cast<int>(PlotWidgetBase::kSteps))},
-          {"globalStyleStepsInverted", ":/resources/svg/style_steps_inverted.svg", "Steps (post)",
-           on_style(static_cast<int>(PlotWidgetBase::kStepsInverted))},
-      });
-
-  // The id is the CurveStyle value; bindEditorToPlot resyncs the checked button to the active plot.
-  style_button_group_ = new QButtonGroup(this);
-  style_button_group_->setExclusive(true);
-  const int initial_style = static_cast<int>(PlotWidgetBase::kLines);
-  const std::array<std::pair<const char*, int>, 6> style_button_specs{{
-      {"globalStyleLines", static_cast<int>(PlotWidgetBase::kLines)},
-      {"globalStyleDots", static_cast<int>(PlotWidgetBase::kDots)},
-      {"globalStyleLinesAndDots", static_cast<int>(PlotWidgetBase::kLinesAndDots)},
-      {"globalStyleSticks", static_cast<int>(PlotWidgetBase::kSticks)},
-      {"globalStyleSteps", static_cast<int>(PlotWidgetBase::kSteps)},
-      {"globalStyleStepsInverted", static_cast<int>(PlotWidgetBase::kStepsInverted)},
-  }};
-  for (const auto& [object_name, style_value] : style_button_specs) {
-    auto* btn = curve_style_header_->parentWidget()->findChild<QToolButton*>(QString::fromLatin1(object_name));
-    if (btn == nullptr) {
-      continue;
-    }
-    btn->setCheckable(true);
-    btn->setChecked(style_value == initial_style);
-    style_button_group_->addButton(btn, style_value);
-  }
-  // The per-button slot already applied it to the active plot.
-  connect(style_button_group_, &QButtonGroup::idClicked, this, [this](int /*style_value*/) {
-    syncFilterEditorPreviewDisplay();
-    syncPanelPreviewDisplay();
-  });
-
-  connect(this, &MainWindow::chromeMetricsChanged, ui_->localToolbarWidget, [this](const ChromeMetrics& metrics) {
-    const int button_extent = metrics.icon_size + metrics.icon_padding;
-    const int band_extent = button_extent + (2 * metrics.layout_padding);
-    for (auto* btn : ui_->localToolbarWidget->findChildren<QToolButton*>()) {
-      btn->setIconSize(QSize(metrics.icon_size, metrics.icon_size));
-      btn->setFixedSize(button_extent, button_extent);
-    }
-    const QMargins band_margins(
-        metrics.layout_padding, metrics.layout_padding, metrics.layout_padding, metrics.layout_padding);
-    if (curve_width_header_ != nullptr) {
-      curve_width_header_->setFixedHeight(band_extent);
-      if (auto* layout = curve_width_header_->layout()) {
-        layout->setContentsMargins(band_margins);
-        layout->setSpacing(metrics.layout_spacing);
-      }
-    }
-    if (curve_style_header_ != nullptr) {
-      curve_style_header_->setFixedHeight(band_extent);
-      if (auto* layout = curve_style_header_->layout()) {
-        layout->setContentsMargins(band_margins);
-        layout->setSpacing(metrics.layout_spacing);
-      }
-    }
-    // The outer layout keeps zero margins: the bands already pad, and padding both would double it.
-  });
-}
-
-void MainWindow::applyActivePlotWidth(double width) {
-  PlotWidget* plot = curve_editor_ != nullptr ? curve_editor_->plot() : nullptr;
-  if (plot == nullptr) {
-    return;
-  }
-  // Plot-level: later curves inherit it. The kWidthButtonSpecs index is the LineWidth value.
-  for (int i = 0; i < static_cast<int>(kWidthButtonSpecs.size()); ++i) {
-    if (qFuzzyCompare(kWidthButtonSpecs[i].second, width)) {
-      plot->setLineWidth(static_cast<LineWidth>(i));
-      onUndoableChange();
-      break;
-    }
-  }
-}
-
-void MainWindow::applyActivePlotStyle(int style) {
-  PlotWidget* plot = curve_editor_ != nullptr ? curve_editor_->plot() : nullptr;
-  if (plot == nullptr) {
-    return;
-  }
-  // Plot-level: later curves inherit it.
-  plot->setDefaultStyle(static_cast<PlotWidgetBase::CurveStyle>(style));
-  onUndoableChange();
 }
 
 MainWindow::WrappedToolboxPanel MainWindow::wrapToolboxPanel(
@@ -10489,18 +10741,8 @@ std::shared_ptr<ToolboxPanelSession> MainWindow::buildToolboxPanelSession(
     for (const DatasetId id : ingested_datasets) {
       session_->sessionManager().refreshDatasetTimeReference(id);
     }
-    // Publish worker-fed toolbox TF after the catalog exposes its object topics.
-#ifdef PJ_WITH_SCENE3D
-    if (transform_service_ != nullptr) {
-      for (const DatasetId id : ingested_datasets) {
-        transform_service_->publishTransforms(id);
-      }
-    }
-#else
-    Q_UNUSED(ingested_datasets);
-#endif
-    // A parser-ingest import focuses the timeline on its data, which the union of earlier loads would bury; plain
-    // write-API toolboxes (empty list) keep the union.
+    // A parser-ingest import moves the playhead to its data, which the union of earlier loads would bury; plain
+    // write-API toolboxes (empty list) seed as a file load does.
     if (ingested_datasets.empty() || !session_->focusPlaybackOnDatasets(ingested_datasets)) {
       session_->seedPlaybackFromSession();
     }
@@ -10517,6 +10759,8 @@ std::shared_ptr<ToolboxPanelSession> MainWindow::buildToolboxPanelSession(
     Q_UNUSED(plugin_id_std);
 #endif
   };
+  wireToolboxTransformsWritten(callbacks, session_->sessionManager());
+  wireToolboxRowsFlushed(callbacks, session_->sessionManager());
   callbacks.on_message = [this, source](PJ_toolbox_message_level_t level, std::string message) {
     if (diagnostic_history_ == nullptr) {
       return;
@@ -10573,14 +10817,8 @@ std::shared_ptr<ToolboxPanelSession> MainWindow::buildToolboxPanelSession(
     if (tracked_token.has_value()) {
       session_->sessionManager().updateIngest(*tracked_token, current, total);
     } else {
-      const auto ids = session_->sessionManager().dataEngine().listTopics(dataset);
-      session_->sessionManager().notifyIngest(QVector<TopicId>(ids.begin(), ids.end()), /*live=*/false);
+      session_->sessionManager().publishDatasetRows(dataset);
     }
-#ifdef PJ_WITH_SCENE3D
-    if (transform_service_ != nullptr) {
-      transform_service_->publishTransforms(dataset);
-    }
-#endif
     // Re-checked: the publishes above may have retired it.
     if (!tracked_token.has_value() || !toolbox_active_imports_.contains(dataset)) {
       return;
@@ -10638,7 +10876,7 @@ std::shared_ptr<ToolboxPanelSession> MainWindow::buildToolboxPanelSession(
   // A plugin re-creating its nodes while a restore applies is part of that restore.
   session->derived_hosts = std::make_unique<DerivedRuntimeHosts>(
       session_->sessionManager(), session_->catalogModel(), plugin_id.toStdString(), [this] {
-        if (!applying_state_ && !progressive_layout_in_flight_) {
+        if (!applying_state_ && progressive_restore_ == nullptr) {
           plugin_history_step_.start();
         }
       });

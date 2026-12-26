@@ -6,7 +6,9 @@ The model behind the MCP tools and the UI. Exact labels and gestures are in the 
 ## Datasets, topics, fields, series
 
 - **Dataset:** one loaded file or one live stream. Each file opened becomes its own dataset, so two runs of the same
-  robot are two datasets side by side. `get_status` lists them with an id, a name and a path.
+  robot are two datasets side by side (two files with the same basename get unique labels like `data.csv` and
+  `data.csv (2)`, and plots/legends/Filter Editor disambiguate shared series names as `topic/field [label]`).
+  `get_status` lists them with an id, a name and a path.
 - **Topic:** a named stream inside a dataset (`/imu`, a CSV's table, an MCAP channel). A topic is either **scalar**
   (numeric or text fields stored as columns) or an **object topic** (images, point clouds, TF, scene entities, logs,
   markers...), which plots cannot draw but 2D/3D scenes and other panels can.
@@ -34,7 +36,8 @@ only be reloaded, replaced, merged or removed.
   only.
 - **Playhead / tracker:** the one time cursor shared by every plot, scene and panel. Playback moves it; so do clicking
   or dragging the time slider and the `playback` tool. Plots draw it as a vertical line with a value box.
-- **Script time** differs again: a filter's `t` is seconds since that filter's first sample; marker rules and object
+- **Script time** differs again: a filter's `t` is seconds since that filter's first sample (`pj.time_origin` holds
+  that sample's absolute time); marker rules and object
   scripts see nanoseconds on the dataset clock (see [scripting.md](./scripting.md)).
 
 ## Source Timeline and comparing runs
@@ -58,7 +61,7 @@ transform or an object script can show one dataset at a time.
 
 Undo and redo (keyboard only: Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y) cover the user's workspace edits. Whatever an agent
 creates (its tabs, derived series, objects, marker sets) is outside the user's undo history, so the user's undo never
-removes it.
+removes it. Removing an agent's series that an undo step plots clears the user's undo history, as unloading a file does.
 
 ## Derived series, derived objects, markers
 
@@ -73,16 +76,20 @@ removes it.
   rows made by an agent or a plugin carry its badge. The Transform Editor (the "+" there) adds and edits the user's own.
 - All of these are saved with the layout, script included, and recompute when their inputs change, reload or stream.
 - A derived object computes only when something wants it: a scene layer showing it, a plotted number output, an
-  explicit evaluation. Moving the playhead reruns it only when a resolved input changes.
+  explicit evaluation. `kFrameTransforms` outputs are the exception: they materialize into the dataset's live TF tree
+  immediately on install so 3D views and `pj.tf.lookup` see the frames right away. Moving the playhead reruns an
+  on-demand object only when a resolved input changes.
 - Removing a series that someone else's series reads is refused: the removal would cascade.
 
 ## Streaming
 
 - A **streaming source** (ROS 2, MQTT, ZeroMQ, UDP, Foxglove bridge, PlotJuggler Bridge, ...) is a plugin; starting
-  one creates a live dataset that grows while it runs. `stop_stream` stops it and keeps the data; in the UI, removing
+  one creates a live dataset that grows while it runs. `stop_stream` stops it and keeps the data it published (rows held back while streaming is paused are dropped); in
+  the UI, removing
   the live dataset stops the stream and deletes its data.
 - **Retention:** the buffer length (seconds) on the Stream page keeps the newest seconds of each stream and drops
-  older samples. A stateful filter sees every sample before it is dropped.
+  older samples; objects (images, clouds) of all live streams also share a memory budget. A stateful filter sees every
+  sample before it is dropped.
 - **Pause** keeps receiving into a side buffer while the display is frozen; resuming merges it.
 - **Demand:** with some sources a topic is subscribed only once it is shown in a view; the topic's right-click menu can
   force streaming of a whole topic first.
@@ -104,7 +111,8 @@ removes it.
 Data loaders, streaming sources, message parsers, toolboxes and Custom Widgets are plugins (extensions), installed
 from the Extensions Marketplace. A file format or a stream needs its loader or streamer **and** a parser for its
 message encoding when the payloads are encoded messages (ROS CDR, Protobuf, JSON...). Which plugin a format needs:
-[formats.md](./formats.md). Enabling, disabling or adding a plugin folder takes effect after a restart.
+[formats.md](./formats.md). Adding a plugin folder (or updating, uninstalling or downgrading a plugin) takes effect
+after a restart; fresh Marketplace installs and enable/disable toggles reload when the Marketplace panel closes.
 
 ## Desktop and browser
 

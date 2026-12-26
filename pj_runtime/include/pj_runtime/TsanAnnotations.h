@@ -4,7 +4,9 @@
 
 #include <QMetaObject>
 #include <QObject>
+#include <QThread>
 #include <memory>
+#include <type_traits>
 #include <utility>
 
 #if defined(__SANITIZE_THREAD__)
@@ -74,34 +76,64 @@ class IgnoreAccesses {
   IgnoreAccesses& operator=(const IgnoreAccesses&) = delete;
 };
 
-/// QMetaObject::invokeMethod(receiver, call, Qt::QueuedConnection) from another thread, with the
-/// hand-off made visible to ThreadSanitizer. Qt orders the post before the call with a futex inside
-/// prebuilt Qt that TSan cannot see, so TSan would report the receiver's first touch of anything
-/// the posting thread wrote: the call's captures, the state it reads, and the functor Qt allocates
-/// on the poster and frees on the receiver. The poster releases a token before posting and the
-/// call acquires it before running; the post itself, where Qt allocates the functor after that
-/// release, is hidden from TSan.
+/// QMetaObject::invokeMethod(receiver, call, Qt::QueuedConnection), with the hand-off made visible to
+/// ThreadSanitizer. Qt orders the post before the call with a futex inside prebuilt Qt that TSan cannot
+/// see, so TSan would report the receiver's first touch of anything the posting thread wrote: the call's
+/// captures, the state it reads, and the functor Qt allocates on the poster and frees on the receiver.
+/// The poster releases a token before posting; the functor acquires it before running and again before
+/// its destruction, so a call Qt discards undelivered (its receiver destroyed first) frees its captures
+/// in order too. The post itself, where Qt allocates the functor after that release, is hidden from TSan.
 ///
 /// Each call gets its own token, freed with the functor. One token shared by every post would
 /// over-synchronize: TSan accumulates releases on an address, so a call that acquires late would
 /// inherit what the poster wrote after posting it (up to its next post), and TSan would miss a
 /// real race between those writes and the call. Plain invokeMethod outside a TSan build.
+#ifdef PJ_TSAN_ENABLED
 template <typename F>
-void invokeQueued(QObject* receiver, F&& call) {
+struct HandOff {
+  std::shared_ptr<char> token;
+  F call;
+
+  HandOff(std::shared_ptr<char> t, F c) : token(std::move(t)), call(std::move(c)) {}
+  HandOff(HandOff&&) noexcept = default;
+  HandOff& operator=(HandOff&&) = delete;
+  HandOff(const HandOff&) = delete;
+  HandOff& operator=(const HandOff&) = delete;
+  ~HandOff() {
+    if (token) {  // null once moved from
+      acquire(token.get());
+    }
+  }
+  void operator()() {
+    acquire(token.get());
+    call();
+  }
+};
+#endif
+
+/// Returns whether Qt accepted the post, as invokeMethod does.
+template <typename F>
+bool invokeQueued(QObject* receiver, F&& call) {
 #ifdef PJ_TSAN_ENABLED
   auto token = std::make_shared<char>();
   release(token.get());
   const IgnoreAccesses hand_off;
-  QMetaObject::invokeMethod(
-      receiver,
-      [token = std::move(token), call = std::forward<F>(call)]() mutable {
-        acquire(token.get());
-        call();
-      },
-      Qt::QueuedConnection);
+  return QMetaObject::invokeMethod(
+      receiver, HandOff<std::decay_t<F>>(std::move(token), std::forward<F>(call)), Qt::QueuedConnection);
 #else
-  QMetaObject::invokeMethod(receiver, std::forward<F>(call), Qt::QueuedConnection);
+  return QMetaObject::invokeMethod(receiver, std::forward<F>(call), Qt::QueuedConnection);
 #endif
+}
+
+/// QMetaObject::invokeMethod(receiver, call, Qt::AutoConnection) with invokeQueued's hand-off: runs `call` at once on
+/// the receiver's thread, and posts it through invokeQueued from any other.
+template <typename F>
+void invokeAuto(QObject* receiver, F&& call) {
+  if (receiver->thread() == QThread::currentThread()) {
+    std::forward<F>(call)();
+  } else {
+    invokeQueued(receiver, std::forward<F>(call));
+  }
 }
 
 }  // namespace PJ::tsan
