@@ -222,7 +222,7 @@ PreferencesDialog::PreferencesDialog(Theme& theme, QWidget* parent)
     QSettings settings;
     ui_->scrubberFloatPrecision->setValue(valuePrecision());
     ui_->curveColorMode->setSelectedIndex(settings.value(u"Preferences::curve_color_global"_s, true).toBool() ? 0 : 1);
-    ui_->clockTimeZone->setSelectedIndex(settings.value(MainWindow::kClockUtcKey, false).toBool() ? 1 : 0);
+    ui_->clockTimeZone->setSelectedIndex(settings.value(MainWindow::kClockUtcKey, MainWindow::kClockUtcDefault).toBool() ? 1 : 0);
     const BatchEngine::Settings batch = BatchEngine::loadSettings();
     ui_->derivedBatchMode->setSelectedIndex(batch.mode == BatchEngine::Mode::kManual ? 1 : 0);
     ui_->scrubberDerivedReloadHz->setValue(batch.reload_hz);

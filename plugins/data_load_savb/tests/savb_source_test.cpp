@@ -340,10 +340,10 @@ TEST_F(SavbSourceTest, OneRecordPerTickWithTheRowsCells) {
 }
 
 TEST_F(SavbSourceTest, GpsAndPpkCellsAreStampedAtTheirGpsEpoch) {
-  LogBuilder b("seq,TIME/host_epoch_ns,GPS/epoch_ns,GPS/pos/gps_lat_deg,PPK/lat_deg");
+  LogBuilder b("seq,TIME/host_epoch_ns,GPS/epoch_ns,GPS/pos/gps_lat_deg,GNSS_PPK/lat_deg");
   b.fmt(kTick, "TICK", "Iqq", "000", "seq,TIME/host_epoch_ns,TICK/mono_ns");
   b.fmt(2, "GPSP", "qd", "00", "GPS/epoch_ns,GPS/pos/gps_lat_deg");
-  b.fmt(3, "PPK_", "d", "0", "PPK/lat_deg");
+  b.fmt(3, "PPK_", "d", "0", "GNSS_PPK/lat_deg");
   auto fix = [&b](int64_t epoch_ns) {
     b.header(2);
     b.put(epoch_ns);
@@ -364,12 +364,12 @@ TEST_F(SavbSourceTest, GpsAndPpkCellsAreStampedAtTheirGpsEpoch) {
   ASSERT_EQ(write_.records.size(), 3u);
   const size_t epoch_rec = at.at(kEpoch - 93'000'000);
   EXPECT_DOUBLE_EQ(num(epoch_rec, "GPS/pos/gps_lat_deg"), 18.5);
-  EXPECT_DOUBLE_EQ(num(epoch_rec, "PPK/lat_deg"), 18.6);
+  EXPECT_DOUBLE_EQ(num(epoch_rec, "GNSS_PPK/lat_deg"), 18.6);
   EXPECT_FALSE(has(epoch_rec, "seq"));
   const size_t row_rec = at.at(kEpoch);
   EXPECT_DOUBLE_EQ(num(row_rec, "seq"), 0.0);
-  EXPECT_FALSE(has(row_rec, "PPK/lat_deg"));
-  EXPECT_DOUBLE_EQ(num(at.at(kEpoch + 200'000'000), "PPK/lat_deg"), 18.6);
+  EXPECT_FALSE(has(row_rec, "GNSS_PPK/lat_deg"));
+  EXPECT_DOUBLE_EQ(num(at.at(kEpoch + 200'000'000), "GNSS_PPK/lat_deg"), 18.6);
 }
 
 TEST_F(SavbSourceTest, StickyValuesAppearOnlyOnTheRowTheyWereLoggedOn) {
@@ -462,21 +462,19 @@ class ScopedIst {
   bool had_ = false;
   std::string saved_;
 };
-constexpr int64_t kIstOffsetNs = (5 * 3600 + 30 * 60) * 1'000'000'000LL;
 
-// The epoch counts from 1970-01-01 00:00 UTC. An older log holds it as true
-// UTC, so the time axis gets this machine's offset to read as local time —
-// the same shift sav_log_to_csv.py applies — fixed once for the whole log.
-TEST_F(SavbSourceTest, OlderUtcLogsAreShownInLocalTime) {
+// An older log holds true UTC: it is kept as the log holds it, whatever the
+// time zone of the machine reading it.
+TEST_F(SavbSourceTest, OlderUtcLogsKeepTheirTime) {
   const ScopedIst ist;
   auto b = makePreamble(/*legacy_utc=*/true);
   tick(b, 0, kEpoch, 0);
   tick(b, 1, kEpoch + 20'000'000, 20'000'000);
   ASSERT_TRUE(import(b.bytes()));
   ASSERT_EQ(write_.records.size(), 2u);
-  EXPECT_EQ(write_.records[0].ts, kEpoch + kIstOffsetNs);
-  EXPECT_EQ(write_.records[1].ts, kEpoch + 20'000'000 + kIstOffsetNs);
-  EXPECT_DOUBLE_EQ(num(0, "TIME/host_epoch_ns"), static_cast<double>(kEpoch + kIstOffsetNs));
+  EXPECT_EQ(write_.records[0].ts, kEpoch);
+  EXPECT_EQ(write_.records[1].ts, kEpoch + 20'000'000);
+  EXPECT_DOUBLE_EQ(num(0, "TIME/host_epoch_ns"), static_cast<double>(kEpoch));
 }
 
 // Newer logs already hold local wall-clock time: not shifted a second time.

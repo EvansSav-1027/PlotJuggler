@@ -38,12 +38,13 @@ works on the `.bin` unchanged:
   (`TIME/host_time`, `GPS/time` — `*_utc` in older logs — `SONAR/age_s`, `IMU/accel_cal/*`,
   `MAG/cal/*`, `MAG/accel_cal/*`) are recomputed from the logged values and
   `CAL`.
-- Time axis: each row's `TIME/host_epoch_ns`, as local wall-clock time. Newer logs
-  hold it that way already (the logger adds the host's UTC offset). Older logs (header
-  column `TIME/host_time_utc`) hold true UTC, so the plugin adds this machine's offset,
-  fixed once per log — the same shift `sav_log_to_csv.py` applies — and
-  `GPS/epoch_ns` gets the same treatment.
-- GPS time stamps: a row with a `GPS/epoch_ns` has its `GPS/*` and `PPK/*` cells
+- Time axis: each row's `TIME/host_epoch_ns`, exactly as the log holds it (and
+  `GPS/epoch_ns` likewise): local wall-clock time in newer logs, where the logger adds
+  the host's UTC offset, true UTC in older ones (header column `TIME/host_time_utc`).
+  The reading machine's time zone is never applied, unlike `sav_log_to_csv.py`, which
+  shifts older logs to local time. The app's clock display defaults to UTC, which
+  prints these stamps without a shift, so the time shown is the time in the log.
+- GPS time stamps: a row with a `GPS/epoch_ns` has its `GPS/*` and `GNSS_PPK/*` cells
   in a second record stamped at that epoch, when the receiver measured them,
   typically 0.1 s before the tick that logged them. An epoch more than 1 s
   before the row's clock, or after it, is ignored and the cells stay on the row.
