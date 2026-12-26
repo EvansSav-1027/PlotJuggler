@@ -84,6 +84,9 @@ constexpr const char* kUtcEpochMarker = "TIME/host_time_utc";
 constexpr const char* kHostEpoch = "TIME/host_epoch_ns";
 constexpr const char* kGpsEpoch = "GPS/epoch_ns";
 constexpr int64_t kNsPerS = 1'000'000'000;
+// A fix is logged on a tick after its epoch (~0.1 s). An epoch outside this
+// window disagrees with the host clock, so its cells stay on the row's stamp.
+constexpr int64_t kMaxGpsLagNs = kNsPerS;
 
 // Seconds since 1970 of a broken-down time read as if it were UTC.
 int64_t civilSeconds(const std::tm& t) {
@@ -344,18 +347,27 @@ class SavbSource : public PJ::FileSourceBase {
       ts = localWallClock(*host);
     }
 
+    // GPS and PPK cells describe the receiver's solution epoch, not the tick.
+    int64_t gps_ts = 0;
+    if (auto gps = raw_int(kGpsEpoch)) {
+      gps_ts = localWallClock(*gps);
+    }
+    const bool at_epoch = gps_ts > 0 && ts >= gps_ts && ts - gps_ts <= kMaxGpsLagNs;
+
     record_.clear();
+    gps_record_.clear();
     for (size_t i = 0; i < columns_.size(); ++i) {
       const std::string& col = columns_[i];
+      auto& record = (at_epoch && (col.starts_with("GPS/") || col.starts_with("PPK/"))) ? gps_record_ : record_;
       if (const RawCell* c = cell(col)) {
         if (c->bit >= 0) {
-          record_.push_back({.field = fields_[i], .value = *asNumber(*c)});
+          record.push_back({.field = fields_[i], .value = *asNumber(*c)});
         } else if (col == kHostEpoch || col == kGpsEpoch) {
-          record_.push_back(
+          record.push_back(
               {.field = fields_[i],
                .value = static_cast<double>(localWallClock(savb::rawInteger(*c->field, c->payload)))});
         } else {
-          record_.push_back({.field = fields_[i], .value = savb::numericValue(*c->field, c->payload)});
+          record.push_back({.field = fields_[i], .value = savb::numericValue(*c->field, c->payload)});
         }
         continue;
       }
@@ -418,10 +430,17 @@ class SavbSource : public PJ::FileSourceBase {
         }
       }
       if (num) {
-        record_.push_back({.field = fields_[i], .value = *num});
+        record.push_back({.field = fields_[i], .value = *num});
       }
     }
     ++rows_;
+    if (!gps_record_.empty()) {  // earlier than rows already written; the store sorts
+      auto s = writeHost().appendBoundRecord(
+          topic_, PJ::Timestamp{gps_ts}, PJ::Span<const PJ::sdk::BoundFieldValue>(gps_record_.data(), gps_record_.size()));
+      if (!s) {
+        return s;
+      }
+    }
     return writeHost().appendBoundRecord(
         topic_, PJ::Timestamp{ts}, PJ::Span<const PJ::sdk::BoundFieldValue>(record_.data(), record_.size()));
   }
@@ -436,6 +455,7 @@ class SavbSource : public PJ::FileSourceBase {
   PJ::sdk::TopicHandle topic_{};
   std::vector<PJ::sdk::FieldHandle> fields_;  // parallel to columns_
   std::vector<PJ::sdk::BoundFieldValue> record_;
+  std::vector<PJ::sdk::BoundFieldValue> gps_record_;  // the row's GPS/PPK cells, stamped at GPS/epoch_ns
   uint64_t rows_ = 0;
   bool epoch_is_utc_ = false;                // see localWallClock()
   std::optional<int64_t> local_offset_ns_;

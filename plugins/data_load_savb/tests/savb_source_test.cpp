@@ -337,6 +337,39 @@ TEST_F(SavbSourceTest, OneRecordPerTickWithTheRowsCells) {
   EXPECT_DOUBLE_EQ(num(1, "seq"), 1.0);
 }
 
+TEST_F(SavbSourceTest, GpsAndPpkCellsAreStampedAtTheirGpsEpoch) {
+  LogBuilder b("seq,TIME/host_epoch_ns,GPS/epoch_ns,GPS/pos/gps_lat_deg,PPK/lat_deg");
+  b.fmt(kTick, "TICK", "Iqq", "000", "seq,TIME/host_epoch_ns,TICK/mono_ns");
+  b.fmt(2, "GPSP", "qd", "00", "GPS/epoch_ns,GPS/pos/gps_lat_deg");
+  b.fmt(3, "PPK_", "d", "0", "PPK/lat_deg");
+  auto fix = [&b](int64_t epoch_ns) {
+    b.header(2);
+    b.put(epoch_ns);
+    b.put(18.5);
+    b.header(3);
+    b.put(18.6);
+  };
+  tick(b, 0, kEpoch, 0);
+  fix(kEpoch - 93'000'000);
+  tick(b, 1, kEpoch + 200'000'000, 200'000'000);
+  fix(kEpoch - 3'600'000'000'000);  // an hour off the host clock: not believed
+  ASSERT_TRUE(import(b.bytes()));
+
+  std::map<int64_t, size_t> at;
+  for (size_t r = 0; r < write_.records.size(); ++r) {
+    at[write_.records[r].ts] = r;
+  }
+  ASSERT_EQ(write_.records.size(), 3u);
+  const size_t epoch_rec = at.at(kEpoch - 93'000'000);
+  EXPECT_DOUBLE_EQ(num(epoch_rec, "GPS/pos/gps_lat_deg"), 18.5);
+  EXPECT_DOUBLE_EQ(num(epoch_rec, "PPK/lat_deg"), 18.6);
+  EXPECT_FALSE(has(epoch_rec, "seq"));
+  const size_t row_rec = at.at(kEpoch);
+  EXPECT_DOUBLE_EQ(num(row_rec, "seq"), 0.0);
+  EXPECT_FALSE(has(row_rec, "PPK/lat_deg"));
+  EXPECT_DOUBLE_EQ(num(at.at(kEpoch + 200'000'000), "PPK/lat_deg"), 18.6);
+}
+
 TEST_F(SavbSourceTest, StickyValuesAppearOnlyOnTheRowTheyWereLoggedOn) {
   auto b = makePreamble();
   tick(b, 0, kEpoch, 0);

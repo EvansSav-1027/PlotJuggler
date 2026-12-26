@@ -21,14 +21,15 @@ the marketplace plugins too, copy `build-savb/bin/libsavb_source_plugin.so`
 
 ## What you get
 
-Exactly what loading the CSV from `sav_log_to_csv.py` with PlotJuggler's CSV
-loader gives, so a layout made for the CSV works on the `.bin` unchanged:
+What loading the CSV from `sav_log_to_csv.py` with PlotJuggler's CSV loader
+gives, except for the GPS time stamps (below), so a layout made for the CSV
+works on the `.bin` unchanged:
 
 - One topic named after the file (`log_20261013_170242_IST`), with one field
   per CSV column — the same names, in the same order (the order is stored in
   the log's header), nothing added.
 - One record per CSV row (one per logged tick), carrying that row's non-blank
-  cells; a blank CSV cell is simply absent, as with the CSV loader. Text
+  cells (but see the GPS time stamps below); a blank CSV cell is simply absent, as with the CSV loader. Text
   columns (`STATUS/active_behavior`, `BUILD/git_ref`, the UTC text columns) are
   strings, everything else float64; `nan`/`ovf` cells are NaN.
 - Rows are built the way the decoder builds them: a record holds only what
@@ -42,6 +43,10 @@ loader gives, so a layout made for the CSV works on the `.bin` unchanged:
   column `TIME/host_time_utc`) hold true UTC, so the plugin adds this machine's offset,
   fixed once per log — the same shift `sav_log_to_csv.py` applies — and
   `GPS/epoch_ns` gets the same treatment.
+- GPS time stamps: a row with a `GPS/epoch_ns` has its `GPS/*` and `PPK/*` cells
+  in a second record stamped at that epoch, when the receiver measured them,
+  typically 0.1 s before the tick that logged them. An epoch more than 1 s
+  before the row's clock, or after it, is ignored and the cells stay on the row.
 
 A truncated tail (power cut) or corrupt stretch is skipped with a warning;
 everything readable is kept.
