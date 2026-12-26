@@ -44,6 +44,8 @@ on:
   push:
     tags:
       - '[0-9]+.[0-9]+.[0-9]+'
+      # A fork's own release between upstream ones (4.2.3.1).
+      - '[0-9]+.[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: write     # softprops/action-gh-release needs write to create/update the Release
@@ -352,6 +354,9 @@ jobs:
             -DCMAKE_POLICY_DEFAULT_CMP0141=NEW \
             '-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:Debug>:Embedded>' \
             -DPJ_INSTALLATION=windows \
+            -DPJ_RELEASE_REPO="${{ github.repository }}" \
+            -DPJ_UPDATE_REPOSITORY_URL="${PJ_WINDOWS_UPDATE_URL}" \
+            -DPJ_UPSTREAM_RELEASE_REPO=PlotJuggler/PlotJuggler \
             -DPJ_BUILD_TESTS=OFF \
             "${launcher_args[@]}"
 

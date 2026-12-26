@@ -93,6 +93,15 @@ class UpdateChecker : public QObject {
   // last value passed to setReleaseApiUrl).
   QUrl releaseApiUrl() const;
 
+  // The GitHub "owner/repo" whose releases this check asks about and links to (the
+  // PJ_RELEASE_REPO stamp); sets the API endpoint and the release-page link. Empty keeps them.
+  void setReleaseRepository(const QString& owner_repo);
+
+  // False when the build shipped without an update repository (an offline-only Windows
+  // installer): its maintenance tool would always report "no update", so a "windows"
+  // installation asks GitHub instead. Default true.
+  void setMaintenanceToolUpdates(bool enabled);
+
   // The PJ_INSTALLATION stamp ("deb", "snap", "windows", "appimage", "source");
   // empty or unknown asks GitHub.
   void setInstallation(const QString& installation);
@@ -136,6 +145,8 @@ class UpdateChecker : public QObject {
   QProcess* pending_probe_ = nullptr;
   QString current_version_;
   QUrl release_api_url_;
+  QString release_tag_url_;  // %1 is the version
+  bool maintenance_tool_updates_ = true;
   QString installation_;
   QString apt_cache_program_;
   QString snap_program_;

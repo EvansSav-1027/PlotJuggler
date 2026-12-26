@@ -1031,7 +1031,13 @@ of the module: its files keep their own SPDX and copyright lines.
 - `UpdateChecker` asks the install's channel (`PJ_INSTALLATION`): `deb` runs
   `apt-cache policy plotjuggler4`, `snap` runs `snap refresh --list`, `windows` runs
   `maintenancetool check-updates`, anything else (and a fallback) asks GitHub's latest
-  release; probes need `QT_CONFIG(process)`.
+  release; probes need `QT_CONFIG(process)`. The GitHub repository it asks and links to is
+  the `PJ_RELEASE_REPO` build stamp (default `PlotJuggler/PlotJuggler`), and a `windows`
+  build without an update repository (`PJ_UPDATE_REPOSITORY_URL` empty: an offline-only
+  installer, whose maintenance tool always reports no update) asks GitHub too.
+  A fork's build can also set `PJ_UPSTREAM_RELEASE_REPO`: the shell then runs a second,
+  GitHub-only check of that repository against `PJ_APP_VERSION` (the version last merged
+  in, from `versions.env`) and shows a newer release there in a toast of its own.
   It emits at most one result signal and routes every failure to `checkFailed`, so the
   shell can stay silent at startup.
 - `TelemetryPing`: the payload is built in `TelemetryPing.cpp`; its privacy contract is

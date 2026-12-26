@@ -351,6 +351,9 @@ if [[ "$TSAN" == "1" ]]; then
   CMAKE_ARGS+=(-DPJ4_BUILD_APP=ON -DPJ_BUILD_TESTS=ON)
 else
   CMAKE_ARGS+=("-DPJ_VERSION=${PJ_VERSION:-${PJ_APP_VERSION}}" "-DPJ_INSTALLATION=${PJ_INSTALLATION:-source}")
+  # Update-check source (CMakeLists.txt): only when set, so a cached value survives a plain rebuild.
+  [[ -n "${PJ_RELEASE_REPO:-}" ]] && CMAKE_ARGS+=("-DPJ_RELEASE_REPO=${PJ_RELEASE_REPO}")
+  [[ -n "${PJ_UPSTREAM_RELEASE_REPO:-}" ]] && CMAKE_ARGS+=("-DPJ_UPSTREAM_RELEASE_REPO=${PJ_UPSTREAM_RELEASE_REPO}")
 fi
 
 # Compile jobs: one per core, but no more than available memory allows. A heavy C++

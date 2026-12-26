@@ -254,6 +254,9 @@ $cmakeArgs += @(
   "-DPJ_VERSION=$PjVersion",
   "-DPJ_INSTALLATION=$PjInstallation"
 )
+# Update-check source (CMakeLists.txt): only when set, so a cached value survives a plain rebuild.
+if ($env:PJ_RELEASE_REPO) { $cmakeArgs += "-DPJ_RELEASE_REPO=$($env:PJ_RELEASE_REPO)" }
+if ($env:PJ_UPSTREAM_RELEASE_REPO) { $cmakeArgs += "-DPJ_UPSTREAM_RELEASE_REPO=$($env:PJ_UPSTREAM_RELEASE_REPO)" }
 
 # PJ_BUILD_TARGET: packaging builds set it to pj_app so only the shipped
 # closure (app + pj-plugin-check) is linked; `all` is the dev default.

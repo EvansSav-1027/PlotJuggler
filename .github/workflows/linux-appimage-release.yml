@@ -39,6 +39,8 @@ on:
   push:
     tags:
       - '[0-9]+.[0-9]+.[0-9]+'
+      # A fork's own release between upstream ones (4.2.3.1).
+      - '[0-9]+.[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: write   # softprops/action-gh-release needs write to create/update the Release
@@ -283,6 +285,10 @@ jobs:
           PJ_BUILD_DEMOS: "OFF"
           PJ_BUILD_RASTER_HELPER: "ON"
           PJ_INSTALLATION: "appimage"
+          # The update check reports this repository's releases.
+          PJ_RELEASE_REPO: ${{ github.repository }}
+          # A fork also reports official releases newer than the version it merged (versions.env).
+          PJ_UPSTREAM_RELEASE_REPO: PlotJuggler/PlotJuggler
           # Release-only: the key that decrypts the empty-dock easter egg GIFs (pj_widgets). Absent on forks: no easter egg.
           PJ_EASTER_EGG_KEY: ${{ secrets.PJ_EASTER_EGG_KEY }}
         shell: bash
@@ -447,6 +453,9 @@ jobs:
           # build tree; the .deb's own copy comes from the AppDir either way.
           PJ_BUILD_RASTER_HELPER: "ON"
           PJ_INSTALLATION: "deb"
+          PJ_RELEASE_REPO: ${{ github.repository }}
+          # A fork also reports official releases newer than the version it merged (versions.env).
+          PJ_UPSTREAM_RELEASE_REPO: PlotJuggler/PlotJuggler
           # Release-only: the key that decrypts the empty-dock easter egg GIFs (pj_widgets). Absent on forks: no easter egg.
           PJ_EASTER_EGG_KEY: ${{ secrets.PJ_EASTER_EGG_KEY }}
         shell: bash

@@ -3838,6 +3838,8 @@ void MainWindow::checkForUpdates(bool interactive) {
     QDesktopServices::setUrlHandler(u"pj-update"_s, this, "onUpdateLinkActivated");
   }
   update_checker_->setInstallation(installation_);
+  update_checker_->setReleaseRepository(release_repo_);
+  update_checker_->setMaintenanceToolUpdates(has_update_repository_);
 
   // Rebound per call for its `interactive`; checkLatestRelease() aborts a check in flight, so no toast reaches the
   // wrong request.
@@ -3889,6 +3891,29 @@ void MainWindow::checkForUpdates(bool interactive) {
       });
 
   update_checker_->checkLatestRelease();
+
+  if (!upstream_repo_.isEmpty()) {
+    if (!upstream_checker_) {
+      upstream_checker_ = new UpdateChecker(this);
+      // GitHub only: the install's own channel delivers this build's updates, not upstream's.
+      upstream_checker_->setInstallation(QString());
+      connect(upstream_checker_, &UpdateChecker::updateAvailable, this, [this](const ReleaseInfo& release) {
+        QString message = tr("Official PlotJuggler <span style='font-weight:600;'>%1</span> is available. "
+                             "This build is based on %2.")
+                              .arg(release.name.toHtmlEscaped(), upstream_base_version_.toHtmlEscaped());
+        if (!release.html_url.isEmpty()) {
+          message += u"<br>"_s + tr("<a href=\"%1\">View on GitHub</a>").arg(release.html_url);
+        }
+        showToast(message);
+      });
+      connect(upstream_checker_, &UpdateChecker::checkFailed, this, [](const QString& reason) {
+        qWarning("Upstream release check failed: %s", qUtf8Printable(reason));
+      });
+    }
+    upstream_checker_->setReleaseRepository(upstream_repo_);
+    upstream_checker_->setCurrentVersion(upstream_base_version_);
+    upstream_checker_->checkLatestRelease();
+  }
 }
 
 void MainWindow::onCheckForUpdates() {
@@ -3897,6 +3922,16 @@ void MainWindow::onCheckForUpdates() {
 
 void MainWindow::setInstallation(const QString& installation) {
   installation_ = installation;
+}
+
+void MainWindow::setUpdateSource(const QString& release_repo, bool has_update_repository) {
+  release_repo_ = release_repo;
+  has_update_repository_ = has_update_repository;
+}
+
+void MainWindow::setUpstreamReleaseSource(const QString& upstream_repo, const QString& base_version) {
+  upstream_repo_ = upstream_repo;
+  upstream_base_version_ = base_version;
 }
 
 void MainWindow::onUpdateLinkActivated(const QUrl& /*url*/) {
@@ -4680,7 +4715,7 @@ void MainWindow::broadcastReferenceLine() {
 void MainWindow::applyTimeLabelFormat() {
   const QSettings settings;
   time_label_format_ =
-      clockFormatFor(settings.value(kDateTimeDisplayKey, false).toBool(), settings.value(kClockUtcKey, false).toBool());
+      clockFormatFor(settings.value(kDateTimeDisplayKey, false).toBool(), settings.value(kClockUtcKey, kClockUtcDefault).toBool());
   forEachPlot([this](PlotWidget* plot) { plot->setTimeLabelFormat(time_label_format_); });
   forEachLogPanel([this](LogDockWidget* log) { log->setTimeLabelFormat(time_label_format_); });
   ui_->timelineWidget->setTimeLabelFormat(time_label_format_);

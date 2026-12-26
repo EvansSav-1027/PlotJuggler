@@ -104,7 +104,10 @@ QString parseSnapRefreshList(const QString& output, const QString& snap_name) {
 }
 
 UpdateChecker::UpdateChecker(QObject* parent)
-    : QObject(parent), network_(new QNetworkAccessManager(this)), release_api_url_(kDefaultReleaseApiUrl) {}
+    : QObject(parent),
+      network_(new QNetworkAccessManager(this)),
+      release_api_url_(kDefaultReleaseApiUrl),
+      release_tag_url_(QString::fromLatin1(kReleaseTagUrl)) {}
 
 UpdateChecker::~UpdateChecker() = default;
 
@@ -118,6 +121,18 @@ void UpdateChecker::setReleaseApiUrl(const QUrl& url) {
 
 QUrl UpdateChecker::releaseApiUrl() const {
   return release_api_url_;
+}
+
+void UpdateChecker::setReleaseRepository(const QString& owner_repo) {
+  if (owner_repo.isEmpty()) {
+    return;
+  }
+  release_api_url_ = QUrl(u"https://api.github.com/repos/%1/releases/latest"_s.arg(owner_repo));
+  release_tag_url_ = u"https://github.com/%1/releases/tag/%2"_s.arg(owner_repo, u"%1"_s);
+}
+
+void UpdateChecker::setMaintenanceToolUpdates(bool enabled) {
+  maintenance_tool_updates_ = enabled;
 }
 
 void UpdateChecker::setInstallation(const QString& installation) {
@@ -178,7 +193,7 @@ void UpdateChecker::checkLatestRelease() {
         [this](int exit_code, const QString& output) { handleSnapRefreshList(exit_code, output); });
     return;
   }
-  if (installation_ == u"windows"_s && QFileInfo::exists(maintenanceToolPath())) {
+  if (installation_ == u"windows"_s && maintenance_tool_updates_ && QFileInfo::exists(maintenanceToolPath())) {
     runProbe(maintenanceToolPath(), {u"check-updates"_s}, [this](int exit_code, const QString& output) {
       handleMaintenanceTool(exit_code, output);
     });
@@ -309,7 +324,7 @@ void UpdateChecker::handleAptPolicy(const QString& output) {
     return;
   }
   const QString version = upstreamVersion(policy.candidate);
-  emit updateAvailable(ReleaseInfo{version, QString::fromLatin1(kReleaseTagUrl).arg(version), UpdateRoute::AptUpgrade});
+  emit updateAvailable(ReleaseInfo{version, release_tag_url_.arg(version), UpdateRoute::AptUpgrade});
 }
 
 void UpdateChecker::handleSnapRefreshList(int exit_code, const QString& output) {
@@ -322,7 +337,7 @@ void UpdateChecker::handleSnapRefreshList(int exit_code, const QString& output) 
     emit upToDate();
     return;
   }
-  const QString html_url = hasReleaseTagUrl(version) ? QString::fromLatin1(kReleaseTagUrl).arg(version) : QString();
+  const QString html_url = hasReleaseTagUrl(version) ? release_tag_url_.arg(version) : QString();
   emit updateAvailable(ReleaseInfo{version, html_url, UpdateRoute::SnapRefresh});
 }
 
@@ -330,7 +345,7 @@ void UpdateChecker::handleMaintenanceTool(int exit_code, const QString& output) 
   const QString version = parseMaintenanceToolUpdate(output, QString::fromLatin1(kComponentId));
   if (!version.isEmpty() && isNewerVersion(version, currentVersion())) {
     emit updateAvailable(
-        ReleaseInfo{version, QString::fromLatin1(kReleaseTagUrl).arg(version), UpdateRoute::MaintenanceTool});
+        ReleaseInfo{version, release_tag_url_.arg(version), UpdateRoute::MaintenanceTool});
     return;
   }
   // IFW documents no exit code for check-updates; an offered update is the

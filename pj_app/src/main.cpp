@@ -698,6 +698,10 @@ int main(int argc, char* argv[]) {
 #ifndef PJ_TARGET_WASM
   // Picks the update channel (apt, snap, the Windows maintenance tool, GitHub).
   window.setInstallation(QStringLiteral(PJ_INSTALLATION_STRING));
+  window.setUpdateSource(
+      QStringLiteral(PJ_RELEASE_REPO_STRING), /*has_update_repository=*/!QStringLiteral(PJ_UPDATE_REPOSITORY_STRING).isEmpty());
+  window.setUpstreamReleaseSource(
+      QStringLiteral(PJ_UPSTREAM_RELEASE_REPO_STRING), QStringLiteral(PJ_UPSTREAM_BASE_VERSION_STRING));
   // Deferred: QNetworkAccessManager needs the running event loop.
   if (!parser.isSet(screenshot_option) &&
       QSettings().value(u"Preferences::check_updates_on_startup"_s, true).toBool()) {

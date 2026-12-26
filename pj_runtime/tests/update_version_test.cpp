@@ -11,9 +11,9 @@ using PJ::versionToComparable;
 namespace {
 
 TEST(UpdateVersionTest, ParsesFullSemver) {
-  EXPECT_EQ(versionToComparable("4.0.0"), 4'000'000);
-  EXPECT_EQ(versionToComparable("3.999.0"), 3'999'000);
-  EXPECT_EQ(versionToComparable("3.999.1"), 3'999'001);
+  EXPECT_EQ(versionToComparable("4.0.0"), 4'000'000'000);
+  EXPECT_EQ(versionToComparable("3.999.0"), 3'999'000'000);
+  EXPECT_EQ(versionToComparable("3.999.1"), 3'999'001'000);
   EXPECT_EQ(versionToComparable("0.0.0"), 0);
 }
 
@@ -43,9 +43,11 @@ TEST(UpdateVersionTest, ReturnsNegativeOnGarbage) {
 }
 
 TEST(UpdateVersionTest, RejectsComponentThatWouldOverflowField) {
-  EXPECT_EQ(versionToComparable("4.999.999"), 4'999'999);  // max in-range
+  EXPECT_EQ(versionToComparable("4.999.999"), 4'999'999'000);  // max in-range
   EXPECT_LT(versionToComparable("4.1000.0"), 0);           // minor overflows its field
   EXPECT_LT(versionToComparable("4.0.1000"), 0);           // patch overflows its field
+  EXPECT_LT(versionToComparable("4.0.0.1000"), 0);         // tweak overflows its field
+  EXPECT_LT(versionToComparable("4.0.0.0.1"), 0);          // no fifth component
 }
 
 TEST(UpdateVersionTest, OrdersAcrossComponents) {
@@ -59,6 +61,11 @@ TEST(UpdateVersionTest, IsNewerVersionComparesStrictly) {
   EXPECT_TRUE(isNewerVersion("v4.0.0", "3.999.0"));
   EXPECT_FALSE(isNewerVersion("3.999.0", "3.999.0"));  // equal is not newer
   EXPECT_FALSE(isNewerVersion("3.998.0", "3.999.0"));  // older
+  // A fork's own release sorts between the upstream releases around it.
+  EXPECT_TRUE(isNewerVersion("4.2.3.1", "4.2.3"));
+  EXPECT_TRUE(isNewerVersion("4.2.3.2", "4.2.3.1"));
+  EXPECT_TRUE(isNewerVersion("4.2.4", "4.2.3.2"));
+  EXPECT_FALSE(isNewerVersion("4.2.3", "4.2.3.1"));
 }
 
 // A malformed tag (either side) must never be treated as an available update.

@@ -291,6 +291,12 @@ class MainWindow : public QMainWindow {
 
   // The PJ_INSTALLATION build stamp: decides where checkForUpdates() looks and how the toast offers an update.
   void setInstallation(const QString& installation);
+  // The GitHub owner/repo the update check reports releases of (empty: upstream), and whether this build ships an
+  // update repository for the Windows maintenance tool (without one the check asks GitHub).
+  void setUpdateSource(const QString& release_repo, bool has_update_repository);
+  // A fork's build: also report a release of `upstream_repo` newer than `base_version`, the upstream version this
+  // build was merged from, in a toast of its own. An empty repo turns the second check off.
+  void setUpstreamReleaseSource(const QString& upstream_repo, const QString& base_version);
 
   // Presents the embedded external-process view in place of the chart area (replacing any presented panel)
   // until its session ends. Desktop only.
@@ -337,6 +343,9 @@ class MainWindow : public QMainWindow {
 
   // Preferences key (bool): wall-clock time labels in UTC instead of the system time zone.
   static constexpr QLatin1StringView kClockUtcKey{"Preferences::clock_utc"};
+  // UTC prints a stored epoch without a time-zone shift: a log that already holds local wall-clock time shows
+  // that time, where Local would add the viewing machine's offset again.
+  static constexpr bool kClockUtcDefault = true;
 
   // Key (bool) of the date-time toggle (buttonUseDateTime): time labels as a clock instead of seconds.
   static constexpr QLatin1StringView kDateTimeDisplayKey{"MainWindow.dateTimeDisplay"};
@@ -1451,6 +1460,12 @@ class MainWindow : public QMainWindow {
   ToastManager* toast_manager_ = nullptr;
   UpdateChecker* update_checker_ = nullptr;
   QString installation_;
+  QString release_repo_;
+  bool has_update_repository_ = true;
+  QString upstream_repo_;
+  QString upstream_base_version_;
+  // Silent unless it finds a newer upstream release: checkForUpdates' own toasts answer "up to date" and failures.
+  UpdateChecker* upstream_checker_ = nullptr;
   TelemetryPing* telemetry_ping_ = nullptr;
   // Rebound on each checkForUpdates(), so each check carries its own interactivity.
   QMetaObject::Connection update_available_conn_;

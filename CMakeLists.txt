@@ -37,6 +37,13 @@ endif()
 # Packaging channel stamped into the anonymous telemetry ping. A channel token
 # (like gcc_64/msvc2022_64), not a version — deliberately NOT in versions.env.
 set(PJ_INSTALLATION "source" CACHE STRING "Packaging channel: source, appimage, deb, snap, windows, macos, or conda")
+# Where the update check looks: the GitHub repository whose latest release it reports, and the update repository a
+# Windows installer was built against (empty: offline installer, so the check asks GitHub, not the maintenance tool).
+set(PJ_RELEASE_REPO "PlotJuggler/PlotJuggler" CACHE STRING "GitHub owner/repo the update check reports releases of")
+set(PJ_UPDATE_REPOSITORY_URL "" CACHE STRING "Update repository URL the Windows installer is built against")
+# A fork's build can also watch the repository it tracks: a newer release there than PJ_APP_VERSION (versions.env, the
+# version last merged in) shows its own toast. Empty: no second check.
+set(PJ_UPSTREAM_RELEASE_REPO "" CACHE STRING "GitHub owner/repo whose releases newer than PJ_APP_VERSION are reported")
 
 configure_file(cmake/pj_version.h.in ${CMAKE_BINARY_DIR}/generated/pj_version.h @ONLY)
 

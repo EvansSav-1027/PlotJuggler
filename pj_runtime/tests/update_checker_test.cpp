@@ -190,6 +190,15 @@ TEST(UpdateCheckerTest, DefaultUrlTargetsPublicRepo) {
   EXPECT_EQ(url.find("/PlotJuggler/PJ4/"), std::string::npos) << url;
 }
 
+// A fork's build reports its own releases: the API endpoint and the maintenance-tool release link follow the repo.
+TEST(UpdateCheckerTest, ReleaseRepositoryRetargetsTheCheck) {
+  PJ::UpdateChecker checker;
+  checker.setReleaseRepository(u"someone/PlotJuggler"_s);
+  EXPECT_EQ(checker.releaseApiUrl().toString(), u"https://api.github.com/repos/someone/PlotJuggler/releases/latest"_s);
+  checker.setReleaseRepository(QString());  // empty keeps the last repository
+  EXPECT_EQ(checker.releaseApiUrl().toString(), u"https://api.github.com/repos/someone/PlotJuggler/releases/latest"_s);
+}
+
 // Channel routing: deb asks apt, snap asks snapd, windows asks the maintenance tool.
 
 namespace {
@@ -476,6 +485,37 @@ TEST(UpdateCheckerChannelTest, WindowsWithoutMaintenanceToolAsksGitHub) {
   const Outcome outcome = runCheck(checker);
   ASSERT_TRUE(outcome.update.has_value());
   EXPECT_EQ(outcome.update->route, PJ::UpdateRoute::Download);
+}
+
+// An offline-only installer's maintenance tool has no repository and would always say "no update": GitHub answers.
+TEST(UpdateCheckerChannelTest, WindowsWithoutUpdateRepositoryAsksGitHub) {
+  FakeProgram tool("There are currently no updates available.\n");
+  LocalHttpServer server;
+  server.setResponse("200 OK", R"({"tag_name":"4.1.0","html_url":"https://x/rel"})");
+  PJ::UpdateChecker checker;
+  checker.setInstallation(u"windows"_s);
+  checker.setMaintenanceToolPath(tool.path());
+  checker.setMaintenanceToolUpdates(false);
+  checker.setReleaseApiUrl(server.url());
+  checker.setCurrentVersion(u"4.0.0"_s);
+
+  const Outcome outcome = runCheck(checker);
+  ASSERT_TRUE(outcome.update.has_value());
+  EXPECT_EQ(outcome.update->route, PJ::UpdateRoute::Download);
+}
+
+// The maintenance tool's "Update now" toast links to the release page of the configured repository.
+TEST(UpdateCheckerChannelTest, MaintenanceToolLinksToTheReleaseRepository) {
+  FakeProgram tool(kIfwUpdate);
+  PJ::UpdateChecker checker;
+  checker.setInstallation(u"windows"_s);
+  checker.setMaintenanceToolPath(tool.path());
+  checker.setReleaseRepository(u"someone/PlotJuggler"_s);
+  checker.setCurrentVersion(u"4.0.3"_s);
+
+  const Outcome outcome = runCheck(checker);
+  ASSERT_TRUE(outcome.update.has_value());
+  EXPECT_EQ(outcome.update->html_url, u"https://github.com/someone/PlotJuggler/releases/tag/4.0.4"_s);
 }
 
 #endif  // QT_CONFIG(process) && !Q_OS_WIN: fixtures are POSIX shell scripts
